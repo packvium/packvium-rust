@@ -270,6 +270,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // ------------------------------------------------------------ ground contact
+    //
+    // `ground_contact_rule` says how an item may rest on others, once it is off the floor.
+    // The default lets it rest on anything. `multiple` asks for two or more items
+    // underneath, as for a board that must span its trestles rather than balance on one;
+    // `single` asks for exactly one, and `covered` for support under every corner. The
+    // board here fits only on top of one trestle, so the rule sends it to a second box.
+    let bench = container("bench", "100", "100", "110");
+    let trestle = with(
+        item("trestle", "80", "80", "100", "3 kg"),
+        json!({ "must_be_on_floor": true, "keep_upright": true }),
+    );
+    let board = with(
+        item("board", "100", "100", "10", "2 kg"),
+        json!({ "keep_upright": true }),
+    );
+    compare(
+        "ground_contact_rule -- a board that must rest on two supports, not one",
+        json!([trestle.clone(), board.clone()]),
+        json!([
+            trestle,
+            with(board, json!({ "ground_contact_rule": "multiple" }))
+        ]),
+        &bench,
+    )?;
+
+    // ------------------------------------------------------------ floor loading
+    //
+    // `max_stack_density` is a limit on the container, not on an item: weight per square
+    // metre of base area, as a warehouse floor or a mezzanine is rated. It is checked at
+    // every level of a stack, not only at the floor. Two 1 kg blocks stacked on a
+    // 100 x 100 mm base load it at 200 kg per square metre. At 150 the second block
+    // needs a column of its own.
+    println!("\nmax_stack_density -- a shelf rated for 150 kg per square metre");
+    let blocks = json!([with(
+        item("block", "100", "100", "100", "1 kg"),
+        json!({ "quantity": 2, "keep_upright": true })
+    )]);
+    for (label, rating) in [
+        ("unrated          ", Value::Null),
+        ("150 kg per m2    ", json!("150 kg")),
+    ] {
+        let mut shelf = json!({ "id": "shelf", "max_payload": "40 kg",
+            "inner_dimensions": { "length": "100", "width": "100", "height": "200" } });
+        if !rating.is_null() {
+            shelf["max_stack_density"] = rating;
+        }
+        let result = pack(blocks.clone(), json!([shelf]))?;
+        println!(
+            "  {label}: {} container(s), {} refused",
+            list(&result["containers"]).len(),
+            list(&result["unpacked_items"]).len()
+        );
+    }
+
     // Every reason printed above is a fact about the request, not a solver failure --
     // which is why it can be turned into a sentence a customer is allowed to read.
     Ok(())

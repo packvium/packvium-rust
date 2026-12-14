@@ -8,9 +8,10 @@ Use it to pick the smallest carton for an order, build a pallet, load a shipping
 or load a truck within its axle ratings and delivery-stop order. Every answer comes back as
 coordinates and rotations for each item, with a reason for anything that did not fit.
 
-> **Version 1.12.0 — the public API is frozen.** Field names, status codes and the
-> objective vector do not change without a major version, so any `1.x` is a safe upgrade
-> from any earlier `1.x`.
+> **Version 1.13.0: the public API is frozen.** Field names, status codes and the
+> objective vector do not change without a major version. A minor release can still refuse a
+> request an earlier one accepted, or return a different valid answer, so read
+> [docs/UPGRADING.md](https://github.com/packvium/packvium-rust/blob/main/docs/UPGRADING.md) before you upgrade.
 > Read [docs/GUARANTEES.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUARANTEES.md)
 > before relying on a result.
 
@@ -24,7 +25,7 @@ or, in `Cargo.toml`:
 
 ```toml
 [dependencies]
-packvium = "1.12"
+packvium = "1.13"
 ```
 
 The package is `packvium` in `Cargo.toml` and the library is `packvium_core` in code. That
@@ -83,7 +84,8 @@ Rules that most projects need on day one:
 - Support is not required by default: `minimum_support_ratio` is 0, so an item may rest on
   nothing above the container floor, and the result then says so in `warnings`
   (`unsupported_placements: N placement(s) rest on nothing above the container floor; ...`).
-  To require support, set it above 0: `"configuration": {"minimum_support_ratio": 0.75}` for three quarters of the base.
+  To require support, set it above 0:
+  `"configuration": {"minimum_support_ratio": 0.75}` for three quarters of the base.
 - Set an `effort_budget` for any answer you store or show twice. See
   [Getting the same answer every time](#getting-the-same-answer-every-time).
 
@@ -116,13 +118,20 @@ fn pack(request: &str) -> Result<String, String> {
 `reason()` is one of `missing_field`, `wrong_type`, `below_minimum`, `above_maximum`,
 `negative_measure`, `invalid_unit`, `duplicate_id`, `not_allowed` or `invalid_value`. A fixed
 placement that is malformed or cannot hold has the code `invalid_fixed_placement` and the
-reason `malformed` or `cannot_hold`.
+reason `malformed`, `invalid_value` (a `placement_id` that is not the entry's own, or a signed
+orientation on an item that is not a `convex_hull`) or `cannot_hold`. `detail()` gives the rule
+in words.
 
 Every `PackError` has `code()`, one closed string per kind of refusal: `invalid_request`,
 `invalid_fixed_placement`, `invalid_input`, `unsupported_feature`, `unsupported_unit`,
 `invalid_number`, `solution_failed_validation` or `time_limit`. Branch on the code, the reason
-and the field; show the message to a person. The message is the same text in every Packvium
-engine.
+and the field, and show the message to a person. A request error's message is the same text
+in every Packvium engine.
+
+A request that breaks several rules reports the first one, in a fixed order that does not
+depend on how the request was written: unsupported fields, then `units`, `output`,
+`currency`, `configuration`, items, containers and fixed placements. [docs/ERRORS.md](https://github.com/packvium/packvium-rust/blob/main/docs/ERRORS.md#when-a-request-breaks-several-rules)
+has the full order, and [every reason with its detail text](https://github.com/packvium/packvium-rust/blob/main/docs/ERRORS.md#reasons).
 
 A request that is valid but does not fit completely is not an error. The result lists what was
 left out, and why, in `unpacked_items`, and `packvium_core::explain_reason` turns each reason
@@ -165,6 +174,141 @@ of the request, so a different seed is a different, equally reproducible request
 exactly its budget reads `complete`, and `termination.any_start_truncated` says whether the
 budget cut a start that might have won.
 
+## Solver profiles
+
+`configuration.solver_profile` sets how hard the search tries. A request that leaves it out
+gets `balanced`, and `PackingConfig::default()` uses `balanced` with a `time_limit_ms` of 1000.
+
+| Profile | Orderings tried | Searches |
+| --- | --- | --- |
+| `fast` | 1 | The extreme-point search, with no layer search |
+| `balanced` | Up to 6 | Extreme points and layers |
+| `quality` | At least 12 | Adds maximal spaces and homogeneous blocks |
+| `exact_small` | Up to 4 | An exact search first, then extreme points and layers |
+
+The ordering counts come from `multi_start_orders` (8 by default), capped or raised per
+profile. The exact search runs under every profile when the order has at most
+`exact_item_limit` items (7 by default). Only `exact_small` stops early, and only when that
+search places everything in one container.
+
+Homogeneous blocks run only under `quality`, or when `configuration.solvers` names solvers
+explicitly. [GUIDE.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUIDE.md#choosing-a-solver-profile)
+compares the profiles across engines.
+
+## Pricing a shipment
+
+Packvium prices a shipment in two separate ways. The commerce API answers what a parcel costs
+with one carrier under a published tariff. A container's `rate_table` lets the packer choose
+the boxes whose carrier charge is lowest. They use different tariff shapes, and nothing
+converts one into the other.
+
+`packvium_core::commerce::quote_json` takes one JSON string holding the tariff document and
+the request. This is the first quote in [`commerce.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/commerce.rs):
+
+```rust
+use packvium_core::commerce::quote_json;
+use serde_json::json;
+
+let input = json!({"document": document(), "request": {
+    "carrier_id": "acme",
+    "service_id": "ground",
+    "tariff_version": 1,
+    "zone": "zone-a",
+    "actual_weight_g": 1200,
+    "volume_mm3": 6_000_000,
+    "requested_accessorials": ["liftgate"],
+}});
+let quote = quote_json(&input.to_string())?; // "status": "ok", "total_minor": 1258
+```
+
+To choose boxes by carrier charge, give every container a `rate_table` and pack with the
+`lowest_landed_cost` objective. In [`objectives.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/objectives.rs)
+the roomy box wins with a charge of 1500 in `score[1]`, although it bills heavier:
+
+```rust
+let configuration = json!({
+    "objective": "lowest_landed_cost",
+    "dimensional_weight_divisor": 5000,
+    "dimensional_weight_length_unit": "cm",
+    "dimensional_weight_weight_unit": "kg"
+});
+let containers = json!([
+    {"id": "snug", "max_payload": "20 kg",
+     "inner_dimensions": {"length": "300", "width": "300", "height": "300"},
+     "rate_table": {"weight_brackets_g": [6000, 20000], "prices_minor": [2400, 3100]}},
+    {"id": "roomy", "max_payload": "20 kg",
+     "inner_dimensions": {"length": "400", "width": "400", "height": "400"},
+     "rate_table": {"weight_brackets_g": [6000, 20000], "prices_minor": [900, 1500]}}
+]);
+```
+
+[GUIDE.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUIDE.md#pricing-a-shipment)
+explains both models, and [docs/COMMERCE-API.md](https://github.com/packvium/packvium-rust/blob/main/docs/COMMERCE-API.md)
+describes the tariff document and every result shape.
+
+## Packaging that is not a rigid box
+
+Three container fields change what "fits" means. Each is a field on
+`packvium_core::Container` and a key of the same name in the JSON request.
+[GUIDE.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUIDE.md#packaging-that-is-not-a-rigid-box)
+gives the rules and what each one refuses.
+
+### Pallet overhang
+
+`pallet_overhang_limit` is an `OverhangLimit { length, width }`: how far a load may pass the
+deck at each end and at each side. Only the deck carries weight. Placements are measured from
+the corner of the overhang zone, so the deck starts at (`length`, `width`). In
+[`constraints.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/constraints.rs)
+a 1250 x 850 mm crate is refused without the limit and placed with 50 mm each side.
+
+### Bags
+
+`deformable_boundary` is a `DeformableBoundary`: `FlatBag` for a two-sheet mailer, or
+`GussetedBag { side_gusset_depth, bottom_gusset_depth, orientation }`. A bag with a bottom
+gusset may stand on it (`BagOrientation::Standing`). In [`shapes.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/shapes.rs)
+the flat mailer takes two books and the same mailer with 25 mm side gussets takes three.
+
+### Boxes cut to size
+
+`made_to_measure` is a `MadeToMeasure` with `minimum`, `increment`,
+`cost_per_square_metre_minor`, `tare_per_square_metre` and `outer_allowance`. The container's
+`inner_dimensions` is the largest box the machine can cut, and each packed container is the
+box cut for its load. [`revisions.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/revisions.rs)
+cuts a 210 x 210 x 110 mm box and then stocks it in the next revision.
+
+## Revising a plan
+
+`packvium_core::revisions` records what changed after a plan was approved and derives the
+next request from it. Each revision names its parent by a SHA-256 digest, so the history can
+be checked later. Each function returns JSON text, or a `RevisionError` with a `code()`:
+
+- `root_revision_json(request)` makes the first revision from the original request.
+- `derive_revision_json(parent, artifact, events)` records events against the approved
+  artifact and derives the next request.
+- `apply_events_json(request, events)` applies events to a request without making a revision.
+- `stock_cut_boxes_json(request, artifact, revision)` turns boxes a machine already cut into
+  stock containers.
+- `verify_revision_chain_json(revisions, artifacts)` checks the chain. `artifacts` is optional.
+
+An event is `item_missing`, `container_substituted`, `placement_locked` or
+`placement_verified`, each with a `sequence` that continues the chain.
+[`revisions.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/revisions.rs)
+walks through a whole chain, and [GUIDE.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUIDE.md#revising-a-plan)
+lists every event's fields.
+
+## Comparing a change before you publish it
+
+`packvium_core::intelligence` answers "is the new carton set actually better?" without
+returning one blended number: a per-order Pareto report (`pareto`), version-pinned scenarios
+compared order by order (`simulation`), a proposal built only from orders both arms answered,
+or none when the evidence is too thin (`recommendations`), an append-only outcome ledger
+(`outcomes`), a holdout replay that refuses to score a proposal on its own evidence
+(`holdout`), and plan revisions recorded as ledger events (`revision_outcomes`). Packing and
+validation arrive as closures you supply, and nothing reads a clock. It is part of the Rust
+API only; the C ABI and the Python, Node and WASM bindings do not expose it.
+[`intelligence.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/intelligence.rs)
+walks through it.
+
 ## Examples
 
 Runnable, each a single file you can read top to bottom:
@@ -178,18 +322,26 @@ cargo run --example basic
 | [`checkout.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/checkout.rs) | A shop's checkout: a cart mapped onto a request and the parcels read back into typed structs, with the cheapest cartons chosen. |
 | [`fulfilment.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/fulfilment.rs) | An order from paid to labelled: a policy rule picks the service, the order is packed under its constraints, `validate_json` checks the plan, and each parcel is priced from a pinned tariff. |
 | [`basic.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/basic.rs) | An order into a carton, read back into typed structs; an item that cannot fit, and why. |
-| [`constraints.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/constraints.rs) | Rotations and keep-upright, stacking limits and top load, support ratio and incompatible tags, each shown with and without the rule, and a crate that fits a pallet only by overhanging its deck. |
+| [`constraints.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/constraints.rs) | Rotations and keep-upright, stacking limits and top load, support ratio and incompatible tags, each shown with and without the rule; a board that must rest on two supports (`ground_contact_rule`), a shelf rated in kg per square metre (`max_stack_density`), and a crate that fits a pallet only by overhanging its deck. |
 | [`objectives.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/objectives.rs) | All seven objectives, the scenes where two of them pick different containers, the lower bound each result states, and a rate card priced in a declared currency. |
+| [`stacking_groups.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/stacking_groups.rs) | Which kinds of goods may rest directly on which: `stacking_group` and `accepts_stacking_groups`, the same bay without and with the rule. |
+| [`policy.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/policy.rs) | A versioned rulebook in the request's `policy` block: `separate_tags`, `require_container_tag`, a rule that `applies_to` one `facility`, and a refusal that cites the rule and its version. |
+| [`fixed_placements.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/fixed_placements.rs) | Packing around what is already loaded: `fixed_placements` quoted from an earlier result by `placement_id`, and the two ways a fixed set is refused. |
+| [`limits.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/limits.rs) | Space you cannot use and counts you may not exceed: obstacles, `max_items`, `tag_limits`, container stock and `max_containers`, pallet overhang, and flat, gusseted and standing bags. |
+| [`serialization.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/serialization.rs) | JSON text in, JSON text out: exact ticks beside decimal values, `alternatives` as scored runners-up, and what is ignored versus refused. |
+| [`extensions.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/extensions.rs) | `SolverRegistry`: a custom `PlacementConstraint` and `CandidateScorer`, what a rule in Rust code gives up against one in the request, and checking the result with `IndependentValidator`. |
 | [`units.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/units.rs) | What you can type (fractions, inches, pounds), why nothing is a float, and exact fits. |
 | [`errors.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/errors.rs) | Branching on a refused request with `code()`, `reason()` and `field()`, and why an item that does not fit is not an error. |
 | [`trucking.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/trucking.rs) | A delivery van: stops unloaded in route order through a named door, and axle loads kept inside their ratings. |
 | [`nested.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/nested.rs) | Mugs and plates into cartons, cartons onto a pallet, with the typed `PackingRequest` API and `pack_nested`; then `pack_nested_with`, whose wider beam finds the carton set the pallet can take. |
 | [`execution.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/execution.rs) | A result turned into a numbered work order, with a safe loading order computed from the placed geometry. |
 | [`reproducibility.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/reproducibility.rs) | `effort_budget` against `time_limit_ms`: the same answer on every run and every machine. |
-| [`shapes.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/shapes.rs) | Items that are not their box: complementary wedges sharing one crate as `convex_hull`, two copies of one wedge paired by a signed rotation (`-L-W+H`), a cushion that compresses under load until the crush limit refuses it, and a mailer that takes more books once it has side gussets. |
+| [`shapes.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/shapes.rs) | Items that are not their box: complementary wedges sharing one crate as `convex_hull`, two copies of one wedge paired by a signed rotation (`-L-W+H`), a cushion that compresses under load until the crush limit refuses it, a mailer that takes more books once it has side gussets, and a pouch that stands on its bottom gusset (`bottom_gusset_depth`, `BagOrientation::Standing`). |
 | [`commerce.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/commerce.rs) | Rate a shipment, apply an eligibility rule, and pin a catalog version. |
 | [`artifacts.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/artifacts.rs) | Hand a result to a system with no engine: one document with the plan, geometry and the request that produced it, exported as CSV and a printable HTML work order. Byte-identical to the other three engines. |
 | [`revisions.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/revisions.rs) | Replan a half-loaded job: a missing item and a placement locked by its `placement_id`, recorded against the approved plan, a replan that keeps the locked item in place, and a hash-chained record that notices an edit (the same revision bytes as the other three engines); then a box cut to measure with a void-fill reserve, stocked at its cut size by the next revision. |
+| [`rebalancing.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/rebalancing.rs) | Moving items between packed containers to even out their weight without breaking a rule. |
+| [`intelligence.rs`](https://github.com/packvium/packvium-rust/blob/main/examples/intelligence.rs) | Whether a proposed carton set is actually better: a per-order Pareto comparison, a proposal withheld when the cohort is too thin, and a holdout replay. |
 
 ## What it covers
 
@@ -198,7 +350,7 @@ cargo run --example basic
 - Constraints: weight and payload limits, permitted rotations, keep-upright, floor-only,
   non-stackable, stack-count and top-load limits, minimum support ratio, tag
   incompatibility, clearance and rectangular obstacles; a pallet load that may overhang its
-  deck by `pallet_overhang_limit`; flat and gusseted mailer bags; and for vehicles, route
+  deck by `pallet_overhang_limit`, and flat and gusseted mailer bags. For vehicles: route
   order by `stop_index`, unloading doors by `access_directions`, and two-axle load limits.
 - Items that are not boxes. A `convex_hull` item packs by its vertices and turns any of the
   24 proper rotations, so a chiral part can pair with its own half turn; a compressible
@@ -210,13 +362,13 @@ cargo run --example basic
   maximal-space and bounded exact search.
 - Every solution is re-validated by logic independent of the search. Unplaced items come
   back with a reason code.
-- A proof, or the distance to one. Under every objective but `shipping_cost` and
-  `lowest_landed_cost`, a result states `optimality.lower_bound` (not for a made-to-measure
-  container, nor for a bound past `2^53 - 1`). A complete result that attains it reports
+- A proof, or the distance to one. Under every built-in objective a result states
+  `optimality.lower_bound` (not for a made-to-measure container, nor for a bound past
+  `2^53 - 1`). A complete result that attains it reports
   `optimal`, which proves no packing obeying the request's rules scores better; any other
   carries the gap to the bound (`gap_key`, `absolute_gap`, `relative_gap`).
 - Multi-container and nested packing. A request splits across as many containers as it
-  needs; `pack_nested` solves caller-defined levels (cartons, then pallets) in order; a
+  needs. `pack_nested` solves caller-defined levels (cartons, then pallets) in order. A
   level with no items of its own packs the previous level's containers, and the chain stops
   at the first level that cannot pack everything. `pack_nested_with(&request, k)` carries
   the `k` best chains from level to level, so the outermost level decides between carton
@@ -254,6 +406,9 @@ cargo run --example basic
 | [docs/PUBLIC-API.md](https://github.com/packvium/packvium-rust/blob/main/docs/PUBLIC-API.md) | Inputs, outputs and status semantics. |
 | [docs/UNITS-AND-NUMERICS.md](https://github.com/packvium/packvium-rust/blob/main/docs/UNITS-AND-NUMERICS.md) | Units, accepted input forms, rounding policy. |
 | [docs/COMMERCE-API.md](https://github.com/packvium/packvium-rust/blob/main/docs/COMMERCE-API.md) | Carrier rating, eligibility rules and catalog versions. |
+| [docs/GUIDE.md](https://github.com/packvium/packvium-rust/blob/main/docs/GUIDE.md) | Solver profiles, pricing, packaging that is not a rigid box, and plan revisions. |
+| [docs/ERRORS.md](https://github.com/packvium/packvium-rust/blob/main/docs/ERRORS.md) | Every refusal a malformed request gets, and how to handle it. |
+| [docs/UPGRADING.md](https://github.com/packvium/packvium-rust/blob/main/docs/UPGRADING.md) | What each minor release changed that a caller can notice. |
 
 The constraint reference and the benchmarks are at [packvium.com](https://packvium.com).
 
@@ -267,13 +422,13 @@ Pick the package for your stack; mixing them in one system is safe.
 
 | Package | Install | Source |
 | --- | --- | --- |
-| Python — [`packvium`](https://pypi.org/project/packvium/) | `pip install packvium` | [packvium-python](https://github.com/packvium/packvium-python) |
-| PHP — [`packvium/packvium`](https://packagist.org/packages/packvium/packvium) | `composer require packvium/packvium` | [packvium-php](https://github.com/packvium/packvium-php) |
-| Rust — [`packvium`](https://crates.io/crates/packvium) | `packvium = "1.12"` | [packvium-rust](https://github.com/packvium/packvium-rust) |
-| Node.js — [`@packvium/engine`](https://www.npmjs.com/package/@packvium/engine) | `npm install @packvium/engine` | [packvium-node](https://github.com/packvium/packvium-node) |
-| Browser / WebAssembly — [`@packvium/browser`](https://www.npmjs.com/package/@packvium/browser) | `npm install @packvium/browser` | [packvium-wasm](https://github.com/packvium/packvium-wasm) |
-| PHP FFI bridge — [`packvium/native-bridge`](https://packagist.org/packages/packvium/native-bridge) | `composer require packvium/native-bridge` | [packvium-php-bridge](https://github.com/packvium/packvium-php-bridge) |
-| Python native selector — `packvium-native` | from source until the native wheels ship | [packvium-python-adapter](https://github.com/packvium/packvium-python-adapter) |
+| Python: [`packvium`](https://pypi.org/project/packvium/) | `pip install packvium` | [packvium-python](https://github.com/packvium/packvium-python) |
+| PHP: [`packvium/packvium`](https://packagist.org/packages/packvium/packvium) | `composer require packvium/packvium` | [packvium-php](https://github.com/packvium/packvium-php) |
+| Rust: [`packvium`](https://crates.io/crates/packvium) | `packvium = "1.13"` | [packvium-rust](https://github.com/packvium/packvium-rust) |
+| Node.js: [`@packvium/engine`](https://www.npmjs.com/package/@packvium/engine) | `npm install @packvium/engine` | [packvium-node](https://github.com/packvium/packvium-node) |
+| Browser / WebAssembly: [`@packvium/browser`](https://www.npmjs.com/package/@packvium/browser) | `npm install @packvium/browser` | [packvium-wasm](https://github.com/packvium/packvium-wasm) |
+| PHP FFI bridge: [`packvium/native-bridge`](https://packagist.org/packages/packvium/native-bridge) | `composer require packvium/native-bridge` | [packvium-php-bridge](https://github.com/packvium/packvium-php-bridge) |
+| Python native selector: [`packvium-native`](https://pypi.org/project/packvium-native/) | `pip install 'packvium-native[native]'` | [packvium-python-adapter](https://github.com/packvium/packvium-python-adapter) |
 
 ## Contributing
 
@@ -292,7 +447,7 @@ CodeMeta form.
 @software{packvium_rust,
   author  = {{Packvium contributors}},
   title   = {Packvium for Rust},
-  version = {1.12.0},
+  version = {1.13.0},
   license = {MIT},
   url     = {https://packvium.com}
 }

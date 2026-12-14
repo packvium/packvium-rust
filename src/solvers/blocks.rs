@@ -84,19 +84,14 @@ fn with_block_node_limit(request: &PackingRequest) -> Cow<'_, PackingRequest> {
 }
 
 /// Whether the lattice can express the whole request as the one block start `fast` and
-/// `balanced` add. Rigid boxes only: a hull or a compressible item is more than its box.
-/// And no request-wide support ratio: a block set in a maximal space may overhang the
+/// `balanced` add. [`supports`] already admits rigid boxes only. And no request-wide
+/// support ratio: a block set in a maximal space may overhang the
 /// block beneath it, which the independent validator would refuse for the whole answer.
 pub(crate) fn supports_block_start(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
 ) -> bool {
-    supports(request, constraints)
-        && request.config.minimum_support_ratio == 0.0
-        && request
-            .items
-            .iter()
-            .all(|item| item.shape_type == ShapeType::RigidCuboid)
+    supports(request, constraints) && request.config.minimum_support_ratio == 0.0
 }
 
 /// The block start `fast` and `balanced` add to their own; the caller has already
@@ -318,6 +313,10 @@ fn supports(request: &PackingRequest, constraints: &[Arc<dyn PlacementConstraint
                 // Block-on-block contacts would need a second implementation of the
                 // stacking-group rule; the per-item search already walks every edge.
                 && item.accepts_stacking_groups.is_empty()
+                // A block reads its members as rigid nominal boxes: a compressible column
+                // would be stacked with no crush check (A13-01). Python and PHP
+                // gate their block solvers the same way.
+                && item.shape_type == ShapeType::RigidCuboid
         })
 }
 

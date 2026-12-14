@@ -17,6 +17,7 @@ mod explain;
 mod fixed;
 mod geometry;
 mod hull;
+pub mod intelligence;
 mod loads;
 mod made_to_measure;
 mod model;

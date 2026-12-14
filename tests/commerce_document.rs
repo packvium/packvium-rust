@@ -417,3 +417,66 @@ fn zones_are_validated_in_code_point_order_of_their_key() {
         refused(&quote_call(&tariff_document(&version), shipment()), first);
     }
 }
+
+fn policy_call(value: &str, context: &str) -> String {
+    format!(
+        r#"{{"document":{{"policy_rules":[{{"rule_id":"r","versions":[{{"scope":"facility",
+        "action":"reject","priority":1,"effective_at":0,"predicates":[{{"scope":"facility",
+        "field":"x","operator":"equals","value":{value}}}]}}]}}]}},
+        "request":{{"scope":"facility","context":{context},"as_of":0}}}}"#
+    )
+}
+
+#[test]
+fn a_policy_number_that_is_not_an_exact_integer_is_refused_at_its_path() {
+    let value = "document.policy_rules[0].versions[0].predicates[0].value";
+    for (predicate, context, path) in [
+        ("2.5", r#"{"x":1}"#, value.to_owned()),
+        ("[1,2.5]", r#"{"x":1}"#, format!("{value}[1]")),
+        (
+            r#"{"b":0.5,"a":[1.5]}"#,
+            r#"{"x":1}"#,
+            format!("{value}[a][0]"),
+        ),
+        ("9007199254740992", r#"{"x":1}"#, value.to_owned()),
+        ("1", r#"{"x":2.5}"#, "request.context[x]".to_owned()),
+        (
+            "1",
+            r#"{"x":{"y":[0,0.1]}}"#,
+            "request.context[x][y][1]".to_owned(),
+        ),
+        ("1", r#"{"x":9.1e15}"#, "request.context[x]".to_owned()),
+        (
+            "1",
+            r#"{"x":-18446744073709551615}"#,
+            "request.context[x]".to_owned(),
+        ),
+    ] {
+        let error = evaluate_policy_json(&policy_call(predicate, context)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{path}: expected an exact integer")
+        );
+    }
+}
+
+#[test]
+fn a_whole_float_is_the_integer_it_spells() {
+    for (predicate, context) in [
+        ("2.0", r#"{"x":2}"#),
+        ("2", r#"{"x":2.0}"#),
+        (r#"{"a":[2.0]}"#, r#"{"x":{"a":[2]}}"#),
+    ] {
+        let answer = evaluate_policy_json(&policy_call(predicate, context)).unwrap();
+        assert!(answer.contains(r#""allowed":false"#), "{answer}");
+    }
+    let whole = quote_json(&quote_call(
+        &tariff_document(TARIFF),
+        r#"{"carrier_id":"a","service_id":"g","tariff_version":1.0,"zone":"z",
+            "actual_weight_g":1000.0,"volume_mm3":1}"#,
+    ));
+    assert_eq!(
+        whole,
+        quote_json(&quote_call(&tariff_document(TARIFF), shipment()))
+    );
+}

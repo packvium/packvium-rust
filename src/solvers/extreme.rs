@@ -33,7 +33,79 @@ pub struct Candidate {
     pub score: i128,
 }
 
-type CandidateOrderKey = (i128, i64, i64, i64, i64, i64, i64, usize);
+type CandidateOrderKey = (i128, i64, i64, i128, i64, i64, i64, usize);
+
+/// Which built-in key ranks feasible candidates once the scorer sum ties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CandidateRanking {
+    /// The envelope's far corner (`candidate_order_key`): every start the profile owns.
+    #[default]
+    FarCorner,
+    /// The reference engine's key (Python's `_candidate_score`): lowest origin, then the
+    /// lowest new top, then the least residual footprint `rx * ry + rz`, then `y`, `x`. Run
+    /// as one added `balanced` start, because the far corner seats an item along
+    /// the wall it is shortest against and can strand a row the residual key keeps whole.
+    LeastResidual,
+}
+
+/// What a sweep ranks its candidates by: the ranking, and for `LeastResidual` the
+/// container's inner size and current top, which are fixed for the whole sweep.
+#[derive(Clone, Copy)]
+struct RankFrame {
+    ranking: CandidateRanking,
+    inner: Dimensions,
+    top: i64,
+}
+
+impl RankFrame {
+    #[cfg(test)]
+    const FAR_CORNER: Self = Self {
+        ranking: CandidateRanking::FarCorner,
+        inner: Dimensions {
+            length: Length(0),
+            width: Length(0),
+            height: Length(0),
+        },
+        top: 0,
+    };
+
+    fn of(state: &ContainerState) -> Self {
+        Self {
+            ranking: state.ranking,
+            inner: state.packed.container.inner_dimensions,
+            top: state.extent[2],
+        }
+    }
+
+    fn key(&self, candidate: &Candidate) -> CandidateOrderKey {
+        match self.ranking {
+            CandidateRanking::FarCorner => candidate_order_key(candidate),
+            CandidateRanking::LeastResidual => self.residual_key(candidate),
+        }
+    }
+
+    /// Python's `_candidate_score`, exactly: every factor is a non-negative tick count below
+    /// `i64::MAX`, so the product and sum fit `i128` with no rounding. Equal keys fall to
+    /// enumeration order, as Python keeps the earlier entry. O(1).
+    fn residual_key(&self, candidate: &Candidate) -> CandidateOrderKey {
+        let origin = candidate.envelope_origin;
+        let envelope = candidate.envelope_dimensions;
+        let top = origin.z + envelope.height.0;
+        let rest_x = i128::from(self.inner.length.0 - (origin.x + envelope.length.0));
+        let rest_y = i128::from(self.inner.width.0 - (origin.y + envelope.width.0));
+        let rest_z = i128::from(self.inner.height.0 - top);
+        (
+            candidate.score,
+            origin.z,
+            self.top.max(top),
+            rest_x * rest_y + rest_z,
+            origin.y,
+            origin.x,
+            0,
+            0,
+        )
+    }
+}
 
 /// Lower ranks first: scorer sum, then the envelope's far corner `z2`, `y2`, `x2`, then
 /// its origin `z`, `y`, `x` and the rotation's table index -- the canonical order (1.10),
@@ -47,7 +119,7 @@ fn candidate_order_key(candidate: &Candidate) -> CandidateOrderKey {
         candidate.score,
         origin.z + envelope.height.0,
         origin.y + envelope.width.0,
-        origin.x + envelope.length.0,
+        i128::from(origin.x + envelope.length.0),
         origin.z,
         origin.y,
         origin.x,
@@ -82,8 +154,9 @@ impl Ord for RankedCandidate {
 }
 
 enum CandidateAccumulator {
-    All(Vec<Candidate>),
+    All(Vec<Candidate>, RankFrame),
     Bounded {
+        frame: RankFrame,
         limit: usize,
         next_ordinal: usize,
         worst_first: BinaryHeap<RankedCandidate>,
@@ -91,11 +164,12 @@ enum CandidateAccumulator {
 }
 
 impl CandidateAccumulator {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, frame: RankFrame) -> Self {
         if limit == usize::MAX {
-            Self::All(Vec::new())
+            Self::All(Vec::new(), frame)
         } else {
             Self::Bounded {
+                frame,
                 limit: limit.max(1),
                 next_ordinal: 0,
                 worst_first: BinaryHeap::new(),
@@ -105,14 +179,15 @@ impl CandidateAccumulator {
 
     fn push(&mut self, candidate: Candidate) {
         match self {
-            Self::All(candidates) => candidates.push(candidate),
+            Self::All(candidates, _) => candidates.push(candidate),
             Self::Bounded {
+                frame,
                 limit,
                 next_ordinal,
                 worst_first,
             } => {
                 let ranked = RankedCandidate {
-                    key: candidate_order_key(&candidate),
+                    key: frame.key(&candidate),
                     ordinal: *next_ordinal,
                     candidate,
                 };
@@ -132,8 +207,8 @@ impl CandidateAccumulator {
 
     fn finish(self) -> Vec<Candidate> {
         match self {
-            Self::All(mut candidates) => {
-                candidates.sort_by_key(candidate_order_key);
+            Self::All(mut candidates, frame) => {
+                candidates.sort_by_key(|candidate| frame.key(candidate));
                 candidates
             }
             Self::Bounded { worst_first, .. } => {
@@ -156,8 +231,13 @@ pub struct ContainerState {
     stack_sensitive: bool,
     route_sensitive: bool,
     compression_sensitive: bool,
+    /// Whether any placement carries `ground_contact_rule: single`, so the candidate sweep
+    /// pays nothing for the check below until one does.
+    single_contact_present: bool,
     /// Largest envelope `x2`, `y2` and `z2` so far: a flat bag's running extents.
     extent: [i64; 3],
+    /// The key this state's sweeps rank candidates by; a copy keeps its parent's.
+    ranking: CandidateRanking,
     /// Candidate origins ordered by (z, y, x), matching the reference engines.
     points: BTreeSet<(i64, i64, i64)>,
     spatial_index: SpatialIndex,
@@ -174,6 +254,12 @@ struct ContainerTrial {
 }
 
 impl ContainerState {
+    /// This state, its sweeps ranked by `ranking`. O(1).
+    pub(crate) fn ranked_by(mut self, ranking: CandidateRanking) -> Self {
+        self.ranking = ranking;
+        self
+    }
+
     pub fn new(mut container: Container, sequence: usize) -> Self {
         // Fixed items enter as real placements, so payload, support, top load and every
         // other rule that reads `placements` holds for them with no rule of its own. They
@@ -198,7 +284,9 @@ impl ContainerState {
             stack_sensitive: false,
             route_sensitive: false,
             compression_sensitive: false,
+            single_contact_present: false,
             extent: [0, 0, 0],
+            ranking: CandidateRanking::FarCorner,
             points: BTreeSet::new(),
             spatial_index,
             placements_by_top: BTreeMap::new(),
@@ -588,7 +676,7 @@ pub fn find_candidates_at_points(
     // Both loop limits are summed once per call, so each candidate's girth check stays O(1).
     let girth = state.packed.container.girth();
     let axle_base = AxleBase::new(&state.packed.container, &state.packed.placements);
-    let mut candidates = CandidateAccumulator::new(limit);
+    let mut candidates = CandidateAccumulator::new(limit, RankFrame::of(state));
     for (point_index, point) in points.into_iter().enumerate() {
         if point_index > 0 && (deadline.expired() || deadline.effort_stops(request, metrics)) {
             break;
@@ -622,7 +710,7 @@ pub fn find_candidates_at_points(
                 y: point.y.saturating_add(clearance),
                 z: point.z.saturating_add(clearance),
             };
-            let tentative = item.item.nesting_height.map(|_| Placement {
+            let candidate_placement = || Placement {
                 instance: item.clone(),
                 position,
                 rotation,
@@ -632,7 +720,8 @@ pub fn find_candidates_at_points(
                 support_ratio: 0.0,
                 top_load: Weight(0),
                 fixed: false,
-            });
+            };
+            let tentative = item.item.nesting_height.map(|_| candidate_placement());
             let placement_collision = state.spatial_index.any_hit(envelope_box, |index| {
                 metrics.collision_checks = metrics.collision_checks.saturating_add(1);
                 let existing = &state.packed.placements[index];
@@ -756,6 +845,17 @@ pub fn find_candidates_at_points(
             if !ground_contact_allowed {
                 continue;
             }
+            if state.single_contact_present
+                && !single_supports_kept(
+                    state,
+                    envelope_box,
+                    nesting_present,
+                    nested_support.as_ref(),
+                    || placement_support_view(&state.packed.placements, &candidate_placement()),
+                )
+            {
+                continue;
+            }
             if (state.route_sensitive || item.item.stop_index.is_some())
                 && !route_contact_allowed_in_state(item.item.stop_index, envelope_box, state)
             {
@@ -825,10 +925,31 @@ pub fn pack_order(
     solver_name: &str,
     deadline: &Deadline,
 ) -> PackingResult {
+    pack_order_ranked(
+        request,
+        ordered,
+        constraints,
+        scorers,
+        solver_name,
+        CandidateRanking::FarCorner,
+        deadline,
+    )
+}
+
+/// `pack_order` with its candidates ranked by `ranking` instead of the far corner.
+pub(crate) fn pack_order_ranked(
+    request: &PackingRequest,
+    ordered: &[ItemInstance],
+    constraints: &[Arc<dyn PlacementConstraint>],
+    scorers: &[Arc<dyn CandidateScorer>],
+    solver_name: &str,
+    ranking: CandidateRanking,
+    deadline: &Deadline,
+) -> PackingResult {
     let deadline = &deadline.for_start();
     let started = deadline.now_ns();
     let mut metrics = SolverMetrics::default();
-    let opened = open_fixed_containers(
+    let mut opened = open_fixed_containers(
         request,
         ordered,
         deadline,
@@ -841,109 +962,44 @@ pub fn pack_order(
                 request,
                 constraints,
                 scorers,
+                ranking,
                 deadline,
                 metrics,
             )
         },
     );
-    let OpenedContainers {
-        mut packed,
-        mut remaining,
-        mut inventory,
-        mut sequences,
-    } = opened.clone();
-
-    if request.config.container_plan_beam_width > 1 {
-        let (planned, left) = pack_container_plans(
+    let (packed, remaining) = if request.config.container_plan_beam_width > 1 {
+        pack_container_plans(
             request,
             opened,
             constraints,
             scorers,
             deadline,
             &mut metrics,
-        );
-        packed = planned;
-        remaining = left;
+        )
     } else {
-        while !remaining.is_empty()
-            && request
-                .config
-                .max_containers
-                .map(|maximum| packed.len() < maximum)
-                .unwrap_or(true)
-            && !deadline.expired()
-        {
-            // Evaluate every eligible container type against the same
-            // `remaining` items and commit to whichever placed the most, rather than
-            // committing up front to the cheapest/smallest eligible type regardless of
-            // how few of the remaining items it can actually hold. Matches the
-            // documented `O(c * b * single_solver_cost)` multi-container-selection
-            // bound Python's `_across_containers`/PHP's `acrossContainers` already
-            // implement (docs/ALGORITHMS-AND-COMPLEXITY.md) -- this was a Rust-specific
-            // gap, not a new cost class.
-            // A round with no container to try is the search ending, not the budget stopping it.
-            let eligible = eligible_containers(request, &remaining, &inventory);
-            if eligible.is_empty() || deadline.effort_stops(request, &metrics) {
-                break;
-            }
-            let mut best: Option<ContainerTrial> = None;
-            for container in eligible {
-                if deadline.expired() {
-                    break;
-                }
-                let (state, next, _) = trial_container(
+        fill_container_rounds(
+            request,
+            deadline,
+            &mut metrics,
+            &mut opened,
+            |_| false,
+            |container, sequence, items, metrics| {
+                try_pack_into(
                     &container,
-                    sequences.get(&container.id).copied().unwrap_or(0) + 1,
-                    &remaining,
+                    sequence,
+                    items,
                     request,
+                    constraints,
+                    scorers,
+                    ranking,
                     deadline,
-                    &mut metrics,
-                    |container, sequence, items, metrics| {
-                        try_pack_into(
-                            &container,
-                            sequence,
-                            items,
-                            request,
-                            constraints,
-                            scorers,
-                            deadline,
-                            metrics,
-                        )
-                    },
-                );
-                let placed = state.packed.placements.len();
-                if placed == 0 {
-                    continue;
-                }
-                let key =
-                    container_selection_key(&state, next.len(), remaining.len(), &request.config);
-                let replace = match &best {
-                    Some(best) => key < best.ordering_key,
-                    None => true,
-                };
-                if replace {
-                    best = Some(ContainerTrial {
-                        state,
-                        remaining: next,
-                        ordering_key: key,
-                    });
-                }
-            }
-            let Some(best) = best else {
-                break;
-            };
-            let ContainerTrial {
-                state,
-                remaining: next,
-                ..
-            } = best;
-            let container_id = state.packed.container.id.clone();
-            *sequences.entry(container_id.clone()).or_default() += 1;
-            decrement(&mut inventory, &container_id);
-            packed.push(state.packed);
-            remaining = next;
-        }
-    }
+                    metrics,
+                )
+            },
+        );
+        (opened.packed, opened.remaining)
+    };
 
     let timed_out = deadline.expired();
     let effort_limited = deadline.effort_stopped();
@@ -999,6 +1055,85 @@ pub fn pack_order(
         objective: request.config.objective.clone(),
         catalog_versions_used: Vec::new(),
         currency: None,
+    }
+}
+
+/// Open further containers one round at a time until every item is placed or nothing can open.
+///
+/// Each round tries every eligible container type against the same remaining items
+/// and commits whichever `container_selection_key` prefers, rather than the cheapest type up
+/// front. This is the documented `O(c * b * single_solver_cost)` multi-container selection
+/// Python's `_across_containers` and PHP's `acrossContainers` implement
+/// (docs/ALGORITHMS-AND-COMPLEXITY.md): at most `min(n, max_containers)` rounds of `c` trials.
+/// `fill` is the solver's own single-container search; `stops_round` lets a solver that guards
+/// its effort budget per trial end a round early without the other solvers paying for it.
+pub(crate) fn fill_container_rounds<F>(
+    request: &PackingRequest,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+    opened: &mut OpenedContainers,
+    stops_round: impl Fn(&SolverMetrics) -> bool,
+    mut fill: F,
+) where
+    F: FnMut(
+        Container,
+        usize,
+        &[ItemInstance],
+        &mut SolverMetrics,
+    ) -> (ContainerState, Vec<ItemInstance>),
+{
+    let maximum = request.config.max_containers.unwrap_or(usize::MAX);
+    while !opened.remaining.is_empty() && opened.packed.len() < maximum && !deadline.expired() {
+        // A round with no container to try is the search ending, not the budget stopping it.
+        let eligible = eligible_containers(request, &opened.remaining, &opened.inventory);
+        if eligible.is_empty() || deadline.effort_stops(request, metrics) {
+            break;
+        }
+        let mut best: Option<ContainerTrial> = None;
+        for container in eligible {
+            if deadline.expired() || stops_round(metrics) {
+                break;
+            }
+            let sequence = opened.sequences.get(&container.id).copied().unwrap_or(0) + 1;
+            let (state, next, _) = trial_container(
+                &container,
+                sequence,
+                &opened.remaining,
+                request,
+                deadline,
+                metrics,
+                &mut fill,
+            );
+            if state.packed.placements.is_empty() {
+                continue;
+            }
+            let key = container_selection_key(
+                &state,
+                next.len(),
+                opened.remaining.len(),
+                &request.config,
+            );
+            if best.as_ref().is_none_or(|best| key < best.ordering_key) {
+                best = Some(ContainerTrial {
+                    state,
+                    remaining: next,
+                    ordering_key: key,
+                });
+            }
+        }
+        let Some(ContainerTrial {
+            state,
+            remaining: next,
+            ..
+        }) = best
+        else {
+            break;
+        };
+        let container_id = state.packed.container.id.clone();
+        *opened.sequences.entry(container_id.clone()).or_default() += 1;
+        decrement(&mut opened.inventory, &container_id);
+        opened.packed.push(state.packed);
+        opened.remaining = next;
     }
 }
 
@@ -1331,10 +1466,14 @@ fn additional_container_lower_bound(plan: &MultiContainerPlan, request: &Packing
     lower
 }
 
+/// A plan's rank in the beam: its bounded score, then the remaining instance ids and the packed
+/// container ids (`<type>#<n>`) as Python's tuples. `Vec<String>` orders element by element, a
+/// prefix first, and `str` orders by UTF-8 bytes, which is code-point order, as Python's `str`.
+/// Keyed once per plan, O(n + c) for n remaining items and c packed containers.
 fn multi_plan_bound(
     plan: &MultiContainerPlan,
     request: &PackingRequest,
-) -> (Vec<i128>, Vec<String>) {
+) -> (Vec<i128>, Vec<String>, Vec<String>) {
     let mut score = multi_plan_score(plan, &[], &request.config);
     let count_index = if request.config.objective == "default" {
         1
@@ -1342,7 +1481,11 @@ fn multi_plan_bound(
         2
     };
     score[count_index] += additional_container_lower_bound(plan, request) as i128;
-    (score, plan.remaining.iter().map(ItemInstance::id).collect())
+    (
+        score,
+        plan.remaining.iter().map(ItemInstance::id).collect(),
+        plan.packed.iter().map(PackedContainer::id).collect(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1405,6 +1548,7 @@ fn pack_container_plans(
                             request,
                             constraints,
                             scorers,
+                            CandidateRanking::FarCorner,
                             deadline,
                             metrics,
                         )
@@ -1508,6 +1652,8 @@ fn commit_placement(state: &mut ContainerState, placement: Placement) {
     }
     state.stack_sensitive |= placement_stack_sensitive(&placement.instance.item);
     state.route_sensitive |= placement.instance.item.stop_index.is_some();
+    state.single_contact_present |=
+        placement.instance.item.ground_contact_rule.as_deref() == Some("single");
     state.compression_sensitive = compression_sensitive;
     state.packed.placements.push(placement);
     let envelope_box = state.packed.placements[placement_index].envelope_box();
@@ -2329,6 +2475,56 @@ fn ground_contact_allowed_from_view(
     }
 }
 
+///, as the JavaScript fallback fixed it in 1.12: a candidate may not become
+/// the second supporter of an item already resting on exactly one, as
+/// `ground_contact_rule: single` requires. That item's own check ran before the candidate
+/// existed, so a block slid in beside the one under a plank turned a valid prefix into a
+/// bridge. Only items whose base is the candidate's top plane can gain it, and only through
+/// footprint overlap. A searched item in a scene without nesting already rests on exactly
+/// one supporter -- its own check, kept since by this one -- so touching it makes two and is
+/// refused without a recount. A fixed item entered without that guarantee, and nesting can
+/// shadow a face contact, so those are recounted exactly on the scene with the candidate.
+/// O(log m + b) for the b placements on that plane, plus one O(contact graph) build per
+/// candidate only when such a recount is needed.
+fn single_supports_kept(
+    state: &ContainerState,
+    candidate: Aabb,
+    nesting_present: bool,
+    nested_view: Option<&CandidateSupportView>,
+    build_view: impl FnOnce() -> CandidateSupportView,
+) -> bool {
+    let Some(level) = state.placements_by_bottom.get(&candidate.z2()) else {
+        return true;
+    };
+    let mut recount = Vec::new();
+    for &index in level {
+        let other = &state.packed.placements[index];
+        if other.instance.item.ground_contact_rule.as_deref() != Some("single")
+            || other.envelope_box().overlap_area_xy(candidate) == 0
+        {
+            continue;
+        }
+        if !nesting_present && !other.fixed {
+            return false;
+        }
+        recount.push(index);
+    }
+    if recount.is_empty() {
+        return true;
+    }
+    let built;
+    let view = match nested_view {
+        Some(view) => view,
+        None => {
+            built = build_view();
+            &built
+        }
+    };
+    recount
+        .iter()
+        .all(|&index| view.graph.supporters(index).len() == 1)
+}
+
 /// A placement with no `stop_index` is never scheduled for removal and rides the whole
 /// route, so nothing can be blocking it -- but it does block everything beneath it.
 /// Ordering it after every real stop expresses both halves at once, and is what
@@ -2786,6 +2982,7 @@ fn try_pack_into(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
     scorers: &[Arc<dyn CandidateScorer>],
+    ranking: CandidateRanking,
     deadline: &Deadline,
     metrics: &mut SolverMetrics,
 ) -> (ContainerState, Vec<ItemInstance>) {
@@ -2797,6 +2994,7 @@ fn try_pack_into(
             request,
             constraints,
             scorers,
+            ranking,
             deadline,
             metrics,
         );
@@ -2808,6 +3006,7 @@ fn try_pack_into(
         request,
         constraints,
         scorers,
+        ranking,
         deadline,
         metrics,
     )
@@ -2821,10 +3020,11 @@ fn try_pack_into_greedy(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
     scorers: &[Arc<dyn CandidateScorer>],
+    ranking: CandidateRanking,
     deadline: &Deadline,
     metrics: &mut SolverMetrics,
 ) -> (ContainerState, Vec<ItemInstance>) {
-    let mut state = ContainerState::new(container.clone(), sequence);
+    let mut state = ContainerState::new(container.clone(), sequence).ranked_by(ranking);
     let current = remaining;
     let mut next = Vec::new();
     let mut processed = vec![false; current.len()];
@@ -3198,6 +3398,7 @@ fn try_pack_into_beam(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
     scorers: &[Arc<dyn CandidateScorer>],
+    ranking: CandidateRanking,
     deadline: &Deadline,
     metrics: &mut SolverMetrics,
 ) -> (ContainerState, Vec<ItemInstance>) {
@@ -3209,11 +3410,12 @@ fn try_pack_into_beam(
         request,
         constraints,
         scorers,
+        ranking,
         deadline,
         metrics,
     );
     let initial = ContainerBeamNode {
-        state: ContainerState::new(container.clone(), sequence),
+        state: ContainerState::new(container.clone(), sequence).ranked_by(ranking),
         unplaced: Vec::new(),
     };
     let mut incumbent = ContainerBeamNode {
@@ -3964,7 +4166,7 @@ mod tests {
     }
 
     fn bounded_selection(candidates: Vec<Candidate>, limit: usize) -> Vec<Candidate> {
-        let mut selected = CandidateAccumulator::new(limit);
+        let mut selected = CandidateAccumulator::new(limit, RankFrame::FAR_CORNER);
         for candidate in candidates {
             selected.push(candidate);
         }
@@ -4244,6 +4446,7 @@ mod tests {
                 &request,
                 &[],
                 &[],
+                CandidateRanking::FarCorner,
                 &Deadline::new(request.config.time_limit_ms),
                 &mut metrics,
             );
@@ -4299,6 +4502,7 @@ mod tests {
             &request,
             &[],
             &[],
+            CandidateRanking::FarCorner,
             &Deadline::new(request.config.time_limit_ms),
             &mut SolverMetrics::default(),
         );
@@ -4354,6 +4558,7 @@ mod tests {
             &request,
             &[],
             &[],
+            CandidateRanking::FarCorner,
             &Deadline::new(request.config.time_limit_ms),
             &mut metrics,
         );
@@ -5126,6 +5331,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_container_plan_bound_breaks_a_full_tie_on_packed_container_ids_in_code_points() {
+        let box_ = container();
+        let item = cube_instance("cube", 10, 1);
+        let request = request(&item.item, &box_, None);
+        let plan = |sequence: usize| OpenedContainers {
+            packed: vec![ContainerState::new(box_.clone(), sequence).packed],
+            remaining: Vec::new(),
+            inventory: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+        };
+        let (tenth, ninth) = (
+            multi_plan_bound(&plan(10), &request),
+            multi_plan_bound(&plan(9), &request),
+        );
+        assert_eq!((&tenth.0, &tenth.1), (&ninth.0, &ninth.1));
+        // Python compares the ids as text, so `#10` sorts before `#9`.
+        assert!(tenth < ninth);
+    }
+
     fn body_at(
         origin: Point,
         size: (i64, i64),
@@ -5335,7 +5560,7 @@ mod made_to_measure_chain_tests {
             score,
         };
 
-        let mut acc = CandidateAccumulator::new(3);
+        let mut acc = CandidateAccumulator::new(3, RankFrame::FAR_CORNER);
         acc.push(make_cand(50, 0));
         acc.push(make_cand(10, 0));
         acc.push(make_cand(30, 0));

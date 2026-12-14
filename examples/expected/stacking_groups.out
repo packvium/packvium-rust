@@ -1,0 +1,16 @@
+
+without the rule
+      at x =   0 mm: pallet  carrying drum
+      at x = 100 mm: pallet  carrying drum
+      at x = 200 mm: carton  carrying nothing
+      left out: carton#2 -- insufficient_support
+
+pallets carry only tins and cartons
+      at x =   0 mm: pallet  carrying carton
+      at x = 100 mm: pallet  carrying carton
+      at x = 200 mm: drum    carrying nothing
+      left out: drum#2 -- insufficient_support
+
+  The bay holds five of the six either way. The rule decides which one stays
+  behind: the drums come off the pallets and the cartons go on. The last drum
+  has nowhere to stand, since the pallets refuse it and a carton carries nothing.

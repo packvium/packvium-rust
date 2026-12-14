@@ -1,0 +1,44 @@
+
+allowed_rotations -- a pole that only fits lying down, forbidden from lying down
+  without the rule: 1 container(s), 1 placed, 0 refused
+  with the rule   : 0 container(s), 0 placed, 1 refused
+      pole#1 -- rotation_restricted: would fit in some container with more rotations allowed, but not with the rotations this item permits
+
+keep_upright -- the same rule, spelled for a paint tin rather than a pole
+  without the rule: 1 container(s), 1 placed, 0 refused
+  with the rule   : 0 container(s), 0 placed, 1 refused
+      pole#1 -- rotation_restricted: would fit in some container with more rotations allowed, but not with the rotations this item permits
+
+max_stacked_items -- five tins fit one column; three high needs two
+  without the rule: 1 container(s), 5 placed, 0 refused
+  with the rule   : 2 container(s), 5 placed, 0 refused
+
+stackable -- a tabletop that nothing may be put on
+  without the rule: 1 container(s), 2 placed, 0 refused
+  with the rule   : 2 container(s), 2 placed, 0 refused
+
+max_top_load -- a tabletop that carries 2 kg and no more
+  without the rule: 1 container(s), 2 placed, 0 refused
+  with the rule   : 2 container(s), 2 placed, 0 refused
+
+minimum_support_ratio -- a slab perched on a quarter of its base
+  without the rule: 1 container(s), 2 placed, 0 refused
+  with the rule   : 2 container(s), 2 placed, 0 refused
+
+incompatible_tags -- bleach that may not share a crate with food
+  without the rule: 1 container(s), 2 placed, 0 refused
+  with the rule   : 2 container(s), 2 placed, 0 refused
+
+pallet_overhang_limit -- a crate a little larger than the deck
+  no overhang      : 0 placed, 1 refused
+      crate#1 -- no_compatible_container_dimensions: does not fit inside any offered container in any rotation
+  50 mm each side  : 1 placed, 0 refused
+      on the deck: 0.903529 of its base; load 1250 x 850 mm
+
+ground_contact_rule -- a board that must rest on two supports, not one
+  without the rule: 1 container(s), 2 placed, 0 refused
+  with the rule   : 2 container(s), 2 placed, 0 refused
+
+max_stack_density -- a shelf rated for 150 kg per square metre
+  unrated          : 1 container(s), 0 refused
+  150 kg per m2    : 2 container(s), 0 refused

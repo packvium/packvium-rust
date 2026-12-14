@@ -1,0 +1,29 @@
+
+==============================================================================
+1. As packed: as few pallets as possible, the first one full
+==============================================================================
+  pallet#1 300 kg (16 items), pallet#2 114 kg (10 items)
+
+==============================================================================
+2. Rebalanced
+==============================================================================
+  moved paint-20l#1 from pallet#1 to pallet#2
+  moved paint-20l#10 from pallet#1 to pallet#2
+  moved paint-20l#11 from pallet#1 to pallet#2
+  moved paint-20l#12 from pallet#1 to pallet#2
+  moved brush-case#4 from pallet#2 to pallet#1
+  pallet#1 207 kg (13 items), pallet#2 207 kg (13 items)
+  still a valid packing: true
+
+  Heavy items move first, because each one narrows the gap most. The paint stays
+  upright in its new place and nothing is left resting on a gap where a moved can
+  used to be -- a move that would do that is rejected, not made.
+
+==============================================================================
+3. When there is nothing to improve
+==============================================================================
+  pallet#1 30 kg (10 items)  improved: false
+
+  One pallet has nothing to balance against, and the result says so rather than
+  inventing a second pallet. The same holds when every candidate move would break a
+  rule: `moves` is empty and the packing comes back as it was.

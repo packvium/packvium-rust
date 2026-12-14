@@ -1,7 +1,7 @@
 use super::extreme::{
-    ContainerState, PointSet, SCORE_SCALE, apply_candidate, billed_dimensional_weight,
-    container_order_key, container_selection_key, decrement, eligible_containers, find_candidates,
-    inventory, ranks_by_volume, score_solution, volume_share_ppm,
+    ContainerState, OpenedContainers, PointSet, SCORE_SCALE, apply_candidate,
+    billed_dimensional_weight, container_order_key, decrement, fill_container_rounds,
+    find_candidates, inventory, ranks_by_volume, score_solution, volume_share_ppm,
 };
 use crate::deadline::Deadline;
 use crate::geometry::ShapeType;
@@ -81,6 +81,12 @@ pub fn pack_exact_one(
             )
         })
         .collect::<Vec<_>>();
+    // The continuation hands its rounds bare instances; their profiles keep the ids interned
+    // over the whole order.
+    let profiles = profiled
+        .iter()
+        .map(|(item, profile)| (item.id(), *profile))
+        .collect::<BTreeMap<_, _>>();
     let mut containers = request.containers.clone();
     containers.sort_by_key(|container| container_order_key(container, &request.config));
     // Each container's root floor is an admissible bound on anything its search can
@@ -161,51 +167,32 @@ pub fn pack_exact_one(
         );
 
         let mut packed_containers = Vec::new();
-        let mut placed = best_state
-            .packed
-            .placements
-            .iter()
-            .map(|placement| placement.instance.id())
-            .collect::<BTreeSet<_>>();
+        let mut remaining = unplaced(items, &best_state);
         if !best_state.packed.placements.is_empty() {
             let first_container_id = best_state.packed.container.id.clone();
             packed_containers.push(best_state.packed);
-            if continues_across_containers && placed.len() < items.len() {
-                let mut inv = inventory(request);
-                let mut sequences: BTreeMap<String, usize> = request
-                    .containers
-                    .iter()
-                    .map(|container| (container.id.clone(), 0))
-                    .collect();
-                decrement(&mut inv, &first_container_id);
-                sequences.insert(first_container_id, 1);
-                let maximum = request.config.max_containers.unwrap_or(usize::MAX);
-                while placed.len() < items.len()
-                    && packed_containers.len() < maximum
-                    && !deadline.expired()
-                {
-                    let remaining_profiled = profiled
-                        .iter()
-                        .filter(|(item, _)| !placed.contains(&item.id()))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    let remaining_items = remaining_profiled
-                        .iter()
-                        .map(|(item, _)| item.clone())
-                        .collect::<Vec<_>>();
-                    let eligible = eligible_containers(request, &remaining_items, &inv);
-                    if eligible.is_empty() || deadline.effort_stops(request, &metrics) {
-                        break;
-                    }
-                    let mut best_round: Option<(ContainerState, (Vec<i128>, String))> = None;
-                    for container in eligible {
-                        if deadline.expired() || deadline.effort_stops(request, &metrics) {
-                            break;
-                        }
-                        let seq = sequences.get(&container.id).copied().unwrap_or(0) + 1;
-                        let round_initial = ContainerState::new(container, seq);
+            if continues_across_containers {
+                let mut opened = OpenedContainers {
+                    packed: packed_containers,
+                    remaining,
+                    inventory: inventory(request),
+                    sequences: BTreeMap::from([(first_container_id.clone(), 1)]),
+                };
+                decrement(&mut opened.inventory, &first_container_id);
+                fill_container_rounds(
+                    request,
+                    deadline,
+                    &mut metrics,
+                    &mut opened,
+                    |metrics| deadline.effort_stops(request, metrics),
+                    |container, sequence, round_items, metrics| {
+                        let round_initial = ContainerState::new(container, sequence);
+                        let round_profiled = round_items
+                            .iter()
+                            .map(|item| (item.clone(), profiles[&item.id()]))
+                            .collect::<Vec<_>>();
                         let (round_fit, round_unfit): (Vec<_>, Vec<_>) =
-                            remaining_profiled.iter().cloned().partition(|(item, _)| {
+                            round_profiled.iter().cloned().partition(|(item, _)| {
                                 item_can_fit_container(
                                     item,
                                     &round_initial.packed.container,
@@ -213,7 +200,7 @@ pub fn pack_exact_one(
                                 )
                             });
                         if round_fit.is_empty() {
-                            continue;
+                            return (round_initial, round_items.to_vec());
                         }
                         let round_floor = optimistic_completion_score(
                             &round_initial,
@@ -223,7 +210,7 @@ pub fn pack_exact_one(
                         );
                         let state = search_one_container(
                             &round_initial,
-                            &remaining_profiled,
+                            &round_profiled,
                             round_fit,
                             &round_unfit,
                             &round_floor,
@@ -231,44 +218,20 @@ pub fn pack_exact_one(
                             constraints,
                             scorers,
                             deadline,
-                            &mut metrics,
+                            metrics,
                         );
-                        let round_placed = state.packed.placements.len();
-                        if round_placed == 0 {
-                            continue;
-                        }
-                        let key = container_selection_key(
-                            &state,
-                            remaining_items.len() - round_placed,
-                            remaining_items.len(),
-                            &request.config,
-                        );
-                        if best_round
-                            .as_ref()
-                            .is_none_or(|(_, best_key)| key < *best_key)
-                        {
-                            best_round = Some((state, key));
-                        }
-                    }
-                    let Some((winner, _)) = best_round else {
-                        break;
-                    };
-                    for placement in &winner.packed.placements {
-                        placed.insert(placement.instance.id());
-                    }
-                    let winner_id = winner.packed.container.id.clone();
-                    *sequences.entry(winner_id.clone()).or_default() += 1;
-                    decrement(&mut inv, &winner_id);
-                    packed_containers.push(winner.packed);
-                }
+                        let next = unplaced(round_items, &state);
+                        (state, next)
+                    },
+                );
+                packed_containers = opened.packed;
+                remaining = opened.remaining;
             }
         }
         let timed_out = deadline.expired();
         let effort_limited = deadline.effort_stopped();
-        let unpacked = items
-            .iter()
-            .filter(|item| !placed.contains(&item.id()))
-            .cloned()
+        let unpacked = remaining
+            .into_iter()
             .map(|instance| {
                 let structural = super::extreme::explain_unfit(request, &instance);
                 let reason = if matches!(
@@ -378,6 +341,21 @@ pub fn pack_exact_one(
         }
     }
     best_result
+}
+
+/// The items `state` did not place, in their given order. O(r log r) for r items.
+fn unplaced(items: &[ItemInstance], state: &ContainerState) -> Vec<ItemInstance> {
+    let placed = state
+        .packed
+        .placements
+        .iter()
+        .map(|placement| placement.instance.id())
+        .collect::<BTreeSet<_>>();
+    items
+        .iter()
+        .filter(|item| !placed.contains(&item.id()))
+        .cloned()
+        .collect()
 }
 
 /// Per-instance constants the admissible bound below reads at every node. Computed

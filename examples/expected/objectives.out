@@ -1,0 +1,17 @@
+default            roomy  score [0,1,150,875000,250000]
+                   not_proven, lower bound [0,1,150,703703]
+lowest_cost        roomy  score [0,150,1,875000,250000]
+                   not_proven, lower bound [0,150,1,703703]
+shipping_cost      snug   score [0,43200000000,1,703703,333333]
+                   not_proven, lower bound [0,43200000000,1,703703,125000]
+lowest_landed_cost roomy  score [0,1500,1,875000,250000]
+                   not_proven, lower bound [0,1500,1,703703]
+  (narrow card)    refused: invalid_input -- invalid input: container "roomy" bills at 12800 g, above its rate table's last bracket (2000 g); the shipment has no published price
+open_dimension     roomy  score [0,1600000,1,150,875000]
+                   not_proven, lower bound [0,800000]
+maximum_value      packed ["gold", "gold"], left behind ["gravel", "gravel"]
+                   best_found, lower bound [2,20,1,0,0]
+default            left behind 1 item(s), score [1,1,0,250000,1000000]
+maximum_volume     left behind 3 item(s), score [428572,3,1,0,0]
+  (in EUR)         roomy score [0,1500,1,875000,250000], prices in EUR
+  (card in USD)    refused: invalid_request -- invalid_request: /containers/0/rate_table/currency: must equal the request currency "EUR"

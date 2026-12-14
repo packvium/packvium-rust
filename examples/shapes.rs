@@ -189,6 +189,28 @@ fn main() {
         mailer(json!({ "kind": "gusseted_bag", "side_gusset_depth": "25" })),
     );
 
+    // A bottom gusset is film folded into the base of the bag, `bottom_gusset_depth` deep.
+    // With `"orientation": "standing"` (`BagOrientation::Standing` in the typed API) the
+    // bag stands on that opened base like a coffee pouch, so its flat length becomes the
+    // height a load may reach. Three bottles 150 mm tall, which must stay upright, into a
+    // 300 x 150 pouch that is 100 mm thick: lying flat it is too thin for any of them;
+    // standing on a 60 mm gusset it takes two.
+    println!("\ngusseted bag -- a pouch that stands on its bottom gusset");
+    let pouch = |orientation: &str| {
+        json!({ "units": { "length": "mm" },
+                "items": [{ "id": "bottle", "quantity": 3, "weight": "300 g",
+                            "allowed_rotations": ["LWH"],
+                            "dimensions": { "length": "50", "width": "50", "height": "150" } }],
+                "containers": [{ "id": "pouch", "quantity": 1,
+                                 "deformable_boundary": { "kind": "gusseted_bag",
+                                                          "bottom_gusset_depth": "60",
+                                                          "orientation": orientation },
+                                 "inner_dimensions": { "length": "300", "width": "150",
+                                                       "height": "100" } }] })
+    };
+    summarise("lying flat", pouch("flat"));
+    summarise("standing", pouch("standing"));
+
     // Both shapes are refused rather than approximated wherever the engine cannot honour
     // them exactly -- a hull on a route, a hull under a configured clearance, a
     // compressible item with `nesting_height`. A wrong answer that validates is worse

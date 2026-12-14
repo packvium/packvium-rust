@@ -1,0 +1,17 @@
+fragile_too_high -- nothing fragile above 400 mm
+  without the rule: vases at [900, 1100] mm
+  independent validation: valid
+  with the rule:    vases at [0, 200] mm, 0 left behind
+  Every point above 400 mm is refused to a vase, so the search stands the vases
+  on the floor and the crates on top of them. Nothing had to stay behind.
+
+wall building -- the cab is at x = 0, the doors at x = 900 mm
+  independent validation: valid
+  independent validation: valid
+  default  parcels at (x, z) (0, 0) (0, 300) (300, 0) (600, 0); 0 mm clear at the doors
+  walls    parcels at (x, z) (0, 0) (0, 300) (300, 0) (300, 300); 300 mm clear at the doors
+
+Neither rule above exists in the JSON request. Hand the same order to
+pack_json, or to the Python, PHP or JavaScript engine, and you get the
+unrestricted answer. That is why a rule everyone must obey belongs in the
+request as data, not in a plug-in.

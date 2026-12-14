@@ -33,7 +33,7 @@ pub use document::CommerceInputError;
 pub use policy::{Decision, PolicyScope, SnapshotError};
 pub use rating::{RateBreakdown, RatingRejection, RatingRequest};
 
-use document::{Document, fail, integer, keys, list, object, optional, text};
+use document::{Document, exact_map, fail, integer, keys, list, object, optional, text};
 use policy::{PolicyRegistry, Rule};
 use rating::{CarrierRegistry, Tariff};
 
@@ -86,9 +86,10 @@ pub fn quote_json(input: &str) -> Result<String, CommerceInputError> {
         let carrier_id = text(&request["carrier_id"], "request.carrier_id")?;
         let service_id = text(&request["service_id"], "request.service_id")?;
         let rating_request = parse_rating_request(request)?;
+        let pinned = integer(&request[pin], &format!("request.{pin}"))?;
 
         Ok(
-            match resolve_tariff(&loaded.carriers, &carrier_id, &service_id, request, pin) {
+            match resolve_tariff(&loaded.carriers, &carrier_id, &service_id, pin, pinned) {
                 Err(rejection) => Err(rejection),
                 Ok(tariff) => rate(tariff, &rating_request)?
                     .map(|breakdown| json!({"quote": quote_payload(&breakdown)})),
@@ -112,7 +113,10 @@ pub fn evaluate_policy_json(input: &str) -> Result<String, CommerceInputError> {
             path: "request.scope".to_owned(),
             message: format!("unsupported policy scope '{scope_text}'"),
         })?;
-        let context = object(&request["context"], "request.context")?;
+        let context = &exact_map(
+            object(&request["context"], "request.context")?,
+            "request.context",
+        )?;
 
         let decision = if pin == "as_of" {
             Ok(loaded.policies.evaluate(
@@ -270,8 +274,8 @@ fn resolve_tariff<'a>(
     carriers: &'a CarrierRegistry,
     carrier_id: &str,
     service_id: &str,
-    request: &Map<String, Value>,
     pin: &str,
+    pinned: i64,
 ) -> Result<&'a Tariff, Rejection> {
     let identity = |extra: Option<(&str, i64)>| {
         let mut fields = Map::new();
@@ -283,8 +287,7 @@ fn resolve_tariff<'a>(
         fields
     };
     if pin == "tariff_version" {
-        // Already shape-checked by the caller's `keys`; a non-integer pin cannot reach here.
-        let version = request["tariff_version"].as_i64().unwrap_or(-1);
+        let version = pinned;
         return carriers
             .tariff(carrier_id, service_id, version)
             .map_err(|_| Rejection {
@@ -292,7 +295,7 @@ fn resolve_tariff<'a>(
                 fields: identity(Some(("tariff_version", version))),
             });
     }
-    let as_of = request["as_of"].as_i64().unwrap_or(0);
+    let as_of = pinned;
     if !carriers.has(carrier_id, service_id) {
         return Err(Rejection {
             code: "tariff_not_found",

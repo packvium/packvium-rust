@@ -653,7 +653,6 @@ mod tests {
             ("/feasibility/code", json!(true)),
             ("/containers/0/volume_utilization", json!(0.5)),
             ("/algorithm/seed", json!(1.5)),
-            ("/score/1", json!({"nested": 1})),
         ] {
             let mut result = result();
             *result.pointer_mut(pointer).unwrap() = value;
@@ -662,6 +661,14 @@ mod tests {
             let error = export_work_order_html(&artifact).unwrap_err();
             assert_eq!(error.code(), "invalid_value", "{pointer}");
         }
+        // The plan builder refuses a score term that is not an exact integer, so a
+        // nested term only reaches the work order through a hand-edited artifact.
+        let mut artifact: Value = serde_json::from_str(&built(&result(), "{}")).unwrap();
+        artifact["plan"]["facts"]["score"][1] = json!({"nested": 1});
+        let artifact = artifact.to_string();
+        assert!(export_csv(&artifact).is_ok());
+        let error = export_work_order_html(&artifact).unwrap_err();
+        assert_eq!(error.code(), "invalid_value");
     }
 
     #[test]
