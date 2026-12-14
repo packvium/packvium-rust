@@ -55,16 +55,55 @@ pub fn list<'a>(value: &'a Value, path: &str) -> Parsed<&'a Vec<Value>> {
         .map_or_else(|| fail(path, "expected a list"), Ok)
 }
 
+/// 2^53 - 1: past it JavaScript has already rounded the JSON number.
+const MAX_EXACT_MAGNITUDE: u64 = 9_007_199_254_740_991;
+
 pub fn integer(value: &Value, path: &str) -> Parsed<i64> {
     // A JSON boolean where an exact integer belongs is a caller mistake, not a 0 or 1.
-    // Past 2^53 - 1 JavaScript has already rounded the JSON number.
+    // A whole number written as a float (2.0) is that integer, because JavaScript cannot
+    // tell 2.0 from 2 once the JSON is parsed.
     match value {
         Value::Number(number) => number
             .as_i64()
-            .filter(|&found| found.unsigned_abs() <= 9_007_199_254_740_991)
+            .or_else(|| whole_float(number.as_f64()?))
+            .filter(|&found| found.unsigned_abs() <= MAX_EXACT_MAGNITUDE)
             .map_or_else(|| fail(path, "expected an exact integer"), Ok),
         _ => fail(path, "expected an exact integer"),
     }
+}
+
+/// The integer a whole float stands for. The ceiling is checked before the cast, and every
+/// integer up to it is exactly representable as an f64, so the cast is always exact.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn whole_float(found: f64) -> Option<i64> {
+    (found.fract() == 0.0 && found.abs() <= MAX_EXACT_MAGNITUDE as f64).then_some(found as i64)
+}
+
+/// A predicate value or context entry with every number in it held to [`integer`].
+/// Strings, booleans and null pass through; lists and objects are walked, an object's keys
+/// in code-point order so the first refusal is the same one in every engine.
+pub fn exact_value(value: &Value, path: &str) -> Parsed<Value> {
+    match value {
+        Value::Number(_) => integer(value, path).map(Value::from),
+        Value::Array(entries) => entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| exact_value(entry, &format!("{path}[{index}]")))
+            .collect::<Parsed<Vec<Value>>>()
+            .map(Value::Array),
+        Value::Object(entries) => exact_map(entries, path).map(Value::Object),
+        _ => Ok(value.clone()),
+    }
+}
+
+/// [`exact_value`] over an object's entries.
+pub fn exact_map(entries: &Map<String, Value>, path: &str) -> Parsed<Map<String, Value>> {
+    let mut ordered: Vec<(&String, &Value)> = entries.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    ordered
+        .into_iter()
+        .map(|(key, entry)| Ok((key.clone(), exact_value(entry, &format!("{path}[{key}]"))?)))
+        .collect()
 }
 
 pub fn text(value: &Value, path: &str) -> Parsed<String> {
@@ -424,7 +463,7 @@ fn parse_predicates(value: &Value, path: &str, scope: PolicyScope) -> Parsed<Vec
             scope: predicate_scope,
             field,
             operator,
-            value,
+            value: exact_value(&value, &format!("{path}.value"))?,
         });
     }
     Ok(predicates)

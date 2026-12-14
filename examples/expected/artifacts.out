@@ -1,0 +1,30 @@
+
+==============================================================================
+1. One document that carries everything a consumer needs
+==============================================================================
+  format:          packvium-operational-artifact/v1
+  plan steps:      4
+  order:           unavailable
+  sales order:     SO-1042
+
+  The request is inside the artifact, not a hash of it: only the request itself lets
+  someone replay the artifact without a lookup.
+
+==============================================================================
+2. A CSV a warehouse system can import
+==============================================================================
+  record,container_index,container_type,sequence,item_type,orientation,x_ticks,y_ticks,z_ticks,x,y,z,length,width,height,length_unit,reason,proof_level
+  step,0,crate,,printer,LWH,0,0,0,0,0,0,420,300,250,mm,,
+  step,0,crate,,toner,LWH,6720000,0,0,420,0,0,300,100,100,mm,,
+
+==============================================================================
+3. A work order to print
+==============================================================================
+  2011 bytes of HTML, one section per container, one checkbox per step
+  contains a script or an external resource: no
+
+==============================================================================
+4. The same bytes in every engine, and a refusal instead of a guess
+==============================================================================
+  canonical JSON: 4297 bytes, starting {"format":"packvium-operational-artifact...
+  a v2 document: refused with unknown_format

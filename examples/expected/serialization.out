@@ -1,0 +1,32 @@
+
+==============================================================================
+1. JSON in, JSON out
+==============================================================================
+  request  720 characters of text
+  result   30485 characters of text
+  status   feasible
+  score    [0, 1, 550, 508428, 571428]  <- exact integers, compared left to right
+  opened   large#1
+
+  one coordinate: {"ticks":0,"unit":"mm","value":"0"}
+
+==============================================================================
+2. alternatives: runners-up, already scored and validated
+==============================================================================
+  asked for 3, got the winner and 2 runner(s)-up
+  winner  score [0, 1, 550, 508428, 571428]  large
+  #1      score [0, 1, 550, 508428, 571428]  large
+  #2      score [0, 1, 550, 508428, 571428]  large
+
+  No runner-up scores better than the winner. Two can share a cost and still be
+  different arrangements. The list is this engine's own: another engine may
+  return different runners-up, or none, for the same request.
+
+==============================================================================
+3. What is refused, and what is not
+==============================================================================
+  misspelled item field   -> feasible; the misspelling was never read
+  unknown objective       -> not_allowed: invalid_request: /configuration/objective: must be one of ["default","lowest_cost","shipping_cost","lowest_landed_cost","open_dimension_height","maximum_value","maximum_volume"]
+  not implemented yet     -> unsupported_feature
+                             unsupported_feature: the Rust core does not yet implement container.pallet_overhang_limit+axles; the request was rejected instead of silently ignoring public fields
+  not JSON                -> invalid_input

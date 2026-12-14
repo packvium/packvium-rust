@@ -1,0 +1,93 @@
+
+== a quote pinned to tariff version 1
+{
+  "api_version": 1,
+  "quote": {
+    "accessorial_charges_minor": [
+      [
+        "liftgate",
+        250
+      ]
+    ],
+    "actual_weight_g": 1200,
+    "base_charge_minor": 900,
+    "billed_weight_g": 1200,
+    "carrier_id": "acme",
+    "dimensional_weight_g": 1200,
+    "fuel_surcharge_minor": 108,
+    "minimum_charge_applied": true,
+    "service_id": "ground",
+    "tariff_version": 1,
+    "total_minor": 1258,
+    "zone": "zone-a"
+  },
+  "status": "ok"
+}
+
+   as of instant 1500 the tariff is version 2, and the price is 1358
+
+== a zone this tariff does not price
+{
+  "api_version": 1,
+  "error": {
+    "code": "unavailable_zone",
+    "fields": {
+      "carrier_id": "acme",
+      "service_id": "ground",
+      "tariff_version": 1,
+      "zone": "zone-nowhere"
+    }
+  },
+  "status": "rejected"
+}
+
+   a negative weight is refused before anything is priced: request: actual_weight_g and volume_mm3 cannot be negative
+
+== a policy decision, with the rule that made it
+{
+  "api_version": 1,
+  "decision": {
+    "allowed": false,
+    "citation": {
+      "action": "reject",
+      "priority": 10,
+      "reason": "class 1.4 is not accepted on air services",
+      "rule_id": "no-hazmat-air",
+      "version": 1
+    },
+    "scope": "hazmat"
+  },
+  "status": "ok"
+}
+
+== catalog version metadata
+{
+  "api_version": 1,
+  "catalog": {
+    "carton_ids": [
+      "box-m"
+    ],
+    "catalog_id": "dc-12",
+    "effective_at": 900,
+    "entry_counts": {
+      "cartons": 1,
+      "exclusions": 0,
+      "items": 1,
+      "overrides": 0,
+      "pallets": 0
+    },
+    "item_ids": [
+      "sku-1"
+    ],
+    "note": "revert the weight correction",
+    "pallet_ids": [],
+    "published_at": 900,
+    "resolved_at": 1700,
+    "rolled_back_from": 1,
+    "version": 2
+  },
+  "status": "ok"
+}
+
+== the canonical form is what you store, log and compare
+{"api_version":1,"quote":{"accessorial_charges_minor":[["liftgate",250]],"actual_weight_g":1200,"base_charge_minor":900,"billed_weight_g":1200,"carrier_id":"acme","dimensional_weight_g":1200,"fuel_surcharge_minor":108,"minimum_charge_applied":true,"service_id":"ground","tariff_version":1,"total_minor":1258,"zone":"zone-a"},"status":"ok"}

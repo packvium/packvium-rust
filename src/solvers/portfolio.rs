@@ -1,4 +1,6 @@
-use super::extreme::{explain_unfit, ranks_by_volume, score_solution};
+use super::extreme::{
+    CandidateRanking, explain_unfit, pack_order_ranked, ranks_by_volume, score_solution,
+};
 use super::{
     pack_block_start, pack_exact_one, pack_homogeneous_blocks, pack_layer_order,
     pack_maximal_order, pack_order, supports_block_start, try_grid, unpriceable_container,
@@ -61,11 +63,13 @@ pub(crate) fn solve_portfolio_with_deadline(
     // The grid solver derives a lattice in closed form and has no candidate-level
     // extension seam. Letting it run with a registered hard constraint would make the
     // registry return a complete result before the constraint-aware solvers are reached
-    //. The emptiness check is O(1) time/O(1) space; ordinary requests keep the
-    // O(r + n) fast path, while extension-bearing requests deliberately use a solver
-    // capable of evaluating every candidate.
+    //, and a registered scorer would never rank a single candidate of a one-type
+    // load. A custom order cannot matter there: every instance is the same item. The
+    // emptiness checks are O(1) time/O(1) space; ordinary requests keep the O(r + n) fast
+    // path, while extension-bearing requests deliberately use a solver capable of
+    // evaluating every candidate.
     let grid_result = if enabled("grid") {
-        let lattice = if constraints.is_empty() {
+        let lattice = if constraints.is_empty() && scorers.is_empty() {
             try_grid(request, deadline)
         } else {
             None
@@ -178,7 +182,7 @@ pub(crate) fn solve_portfolio_with_deadline(
         1
     };
     let block_start = adds_block_start(request, &instances, constraints);
-    let planned_start_count = orders.len() * per_order
+    let own_planned_start_count = orders.len() * per_order
         + if staged_plan_search { 2 } else { 0 }
         + usize::from(block_start)
         + usize::from(
@@ -187,6 +191,13 @@ pub(crate) fn solve_portfolio_with_deadline(
         )
         + usize::from(!matches!(request.config.profile, SolverProfile::Fast))
         + usize::from(instances.len() <= request.config.exact_item_limit);
+    // Planned last, so it runs only where a restart budget covers every start before it.
+    let residual_order = (adds_residual_start(request)
+        && enabled("extreme_points")
+        && own_planned_start_count < restart_limit)
+        .then(|| orders.own.first().cloned())
+        .flatten();
+    let planned_start_count = own_planned_start_count + usize::from(residual_order.is_some());
 
     let block_result = if enabled("homogeneous_blocks")
         && (explicit_selection || request.config.profile == SolverProfile::Quality)
@@ -214,6 +225,7 @@ pub(crate) fn solve_portfolio_with_deadline(
     } else {
         None
     };
+    let mut residual_result = None;
     let (mut results, replacement_results) = if enabled("extreme_points")
         || enabled("maximal_spaces")
     {
@@ -255,10 +267,16 @@ pub(crate) fn solve_portfolio_with_deadline(
             }
             (staged, replacement_greedy)
         } else {
-            split_own(
-                run_orders(request, constraints, scorers, orders.all(), deadline),
-                orders.own.len(),
-            )
+            let (per_order, residual) = run_orders_with_residual(
+                request,
+                constraints,
+                scorers,
+                orders.all(),
+                residual_order,
+                deadline,
+            );
+            residual_result = residual;
+            split_own(per_order, orders.own.len())
         }
     } else {
         (Vec::new(), Vec::new())
@@ -325,6 +343,16 @@ pub(crate) fn solve_portfolio_with_deadline(
     let (replacement_winners, outranked_replacements) =
         outright_winners(replacement_results, &results);
     results.extend(replacement_winners);
+    // Like a replacement, it may improve the answer but never take a tie from the profile's
+    // own starts, so it is ranked against every other answer once they are all in.
+    let mut tied_residual_start = None;
+    if let Some(result) = residual_result {
+        if strictly_beats_all(&result, &results) {
+            results.push(result);
+        } else {
+            tied_residual_start = Some(result);
+        }
+    }
 
     if explicit_selection {
         results.sort_by_key(|result| {
@@ -404,6 +432,7 @@ pub(crate) fn solve_portfolio_with_deadline(
         .iter()
         .chain(&outranked_replacements)
         .chain(tied_block_start.iter())
+        .chain(tied_residual_start.iter())
         .enumerate()
         .map(|(index, result)| StartRecord {
             id: format!("{}#{}", result.algorithm.solver, index + 1),
@@ -474,6 +503,22 @@ fn adds_block_start(
         && spans_item_types(instances)
         && shares_one_ordering_lead(instances, &request.config.objective)
         && supports_block_start(request, constraints)
+}
+
+/// Whether `balanced` adds one extreme-point start ranked by the reference key.
+///
+/// Every own start ranks by the far corner, which can seat an item along the wall it is
+/// shortest against and strand the row beside it; Python's residual key keeps that row
+/// whole. On the 343 `balanced` conformance fixtures this one start, on the profile's first
+/// order, strictly beat the whole portfolio on four and changed no other answer, since a
+/// tie or worse keeps the own answer (measured 2026-11-24). `balanced` only: `fast` is
+/// latency-bound and `quality` runs its own staged search. Off for an explicit solver list, a container-plan beam and a single-order
+/// request, whose answers the caller pinned to their own search. O(1).
+fn adds_residual_start(request: &PackingRequest) -> bool {
+    request.config.profile == SolverProfile::Balanced
+        && request.config.multi_start_orders > 1
+        && request.config.solvers.is_empty()
+        && request.config.container_plan_beam_width <= 1
 }
 
 fn spans_item_types(instances: &[ItemInstance]) -> bool {
@@ -617,6 +662,48 @@ fn apply_portfolio_termination(
             result.status == PackingStatus::InvalidResult,
         ));
     }
+}
+
+/// `run_orders`, and beside them the `LeastResidual` start on `residual`, its own order.
+///
+/// On threads it runs alongside the own starts, so it adds one start of work but no wall
+/// time while a core is free; in sequence it runs after them. O(1) beyond the starts.
+fn run_orders_with_residual(
+    request: &PackingRequest,
+    constraints: &[Arc<dyn PlacementConstraint>],
+    scorers: &[Arc<dyn CandidateScorer>],
+    orders: Vec<(String, Vec<ItemInstance>)>,
+    residual: Option<StartOrder>,
+    deadline: &Deadline,
+) -> (Vec<Vec<PackingResult>>, Option<PackingResult>) {
+    let run_residual = |(name, order): StartOrder| {
+        (!deadline.expired()).then(|| {
+            pack_order_ranked(
+                request,
+                &order,
+                constraints,
+                scorers,
+                &format!("extreme_points:{name}:least_residual"),
+                CandidateRanking::LeastResidual,
+                deadline,
+            )
+        })
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if request.config.parallel
+        && let Some(residual) = residual.clone()
+    {
+        return std::thread::scope(|scope| {
+            let handle = scope.spawn(|| run_residual(residual));
+            let own = run_orders(request, constraints, scorers, orders, deadline);
+            let residual = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (own, residual)
+        });
+    }
+    let own = run_orders(request, constraints, scorers, orders, deadline);
+    (own, residual.and_then(run_residual))
 }
 
 /// Each order's answers, in order; a start the deadline skipped ends the list early.
@@ -1207,9 +1294,17 @@ mod tests {
             );
             let solvers = start_solvers(&result);
             assert_eq!(block_starts(&result), 1, "{profile}: {solvers:?}");
-            assert_eq!(
-                solvers.last().map(String::as_str),
-                Some("homogeneous_blocks")
+            // Only the least-residual start that `balanced` plans after it may follow.
+            let last_but_residual = result["termination"]["starts"]
+                .as_array()
+                .expect("start records")
+                .iter()
+                .map(|start| start["id"].as_str().expect("start id"))
+                .rfind(|id| !id.contains(":least_residual#"))
+                .expect("a start");
+            assert!(
+                last_but_residual.starts_with("homogeneous_blocks#"),
+                "{profile}: {solvers:?}"
             );
         }
     }
@@ -1520,6 +1615,75 @@ mod tests {
                     .all(|id| !id.starts_with(&format!("extreme_points:{repeated}#"))),
                 "{repeated} repeats the base-area order: {starts:?}"
             );
+        }
+    }
+
+    /// Regression (conformance `regression-cumulative-weight-never-exceeds-max-payload`): the
+    /// far corner stands the second carton beside the first along the 480 mm wall, which
+    /// leaves no floor for a third, so every own start packs four where five fit by weight.
+    /// The added start ranks by the reference key, keeps the floor row whole, and wins. The
+    /// tags keep the request past the exact search's item limit and off the uniform grid.
+    #[test]
+    fn balanced_adds_a_least_residual_start_that_wins_outright() {
+        let items = json!([{"id": "carton", "quantity": 6,
+                            "dimensions": {"length": "165", "width": "160", "height": "262"},
+                            "weight": {"value": "5375", "unit": "g"}},
+                           {"id": "tag", "quantity": 3,
+                            "dimensions": {"length": "20", "width": "20", "height": "20"},
+                            "weight": {"value": "10", "unit": "g"}}]);
+        let containers = json!([{"id": "box", "quantity": 1,
+                                 "inner_dimensions": {"length": "376", "width": "480", "height": "336"},
+                                 "max_payload": {"value": "31500", "unit": "g"}}]);
+        let result = solve(
+            json!({"solver_profile": "balanced"}),
+            items.clone(),
+            containers.clone(),
+        );
+
+        assert_eq!(result["summary"]["packed_item_count"], 8);
+        let solver = result["algorithm"]["solver"].as_str().expect("solver");
+        assert!(solver.ends_with(":least_residual"), "{solver}");
+        let own = solve(
+            json!({"solver_profile": "balanced", "solvers": ["extreme_points"]}),
+            items,
+            containers,
+        );
+        assert_eq!(own["summary"]["packed_item_count"], 7);
+    }
+
+    /// A tie keeps the profile's own answer, and the start that only tied keeps its record;
+    /// `fast`, an explicit solver list and a single order never add it.
+    #[test]
+    fn a_least_residual_start_that_only_ties_keeps_the_own_answer() {
+        let ids = |result: &Value| {
+            result["termination"]["starts"]
+                .as_array()
+                .expect("start records")
+                .iter()
+                .map(|start| start["id"].as_str().expect("start id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let residual = |result: &Value| ids(result).iter().any(|id| id.contains(":least_residual"));
+        let balanced = solve(
+            json!({"solver_profile": "balanced"}),
+            four_similar_cartons(),
+            carton_box(),
+        );
+        assert!(residual(&balanced), "{:?}", ids(&balanced));
+        assert!(
+            !balanced["algorithm"]["solver"]
+                .as_str()
+                .expect("solver")
+                .contains(":least_residual")
+        );
+        for configuration in [
+            json!({"solver_profile": "fast"}),
+            json!({"solver_profile": "balanced", "solvers": ["extreme_points"]}),
+            json!({"solver_profile": "balanced", "multi_start_orders": 1}),
+            json!({"solver_profile": "quality"}),
+        ] {
+            let result = solve(configuration.clone(), four_similar_cartons(), carton_box());
+            assert!(!residual(&result), "{configuration}: {:?}", ids(&result));
         }
     }
 

@@ -1,0 +1,47 @@
+
+==============================================================================
+1. The fridge is already in, in the far corner
+==============================================================================
+  status feasible
+    fridge#1    at (1700, 700, 0) mm   fixed
+    box#1       at (0, 0, 0) mm
+    box#2       at (500, 0, 0) mm
+    box#3       at (1000, 0, 0) mm
+    box#4       at (1500, 0, 0) mm
+    box#5       at (2000, 0, 0) mm
+    box#6       at (0, 400, 0) mm
+
+  The six boxes are placed around it. The fridge is exactly where it was put,
+  and its 80 kg counts against the van's payload like any other item.
+
+==============================================================================
+2. Lock half of an earlier plan, then add a late order
+==============================================================================
+  morning plan: 7 placed; 4 are on the van when a late order arrives
+  first placement's id: ["van#1",0,0,0,"fridge","LWH"]
+  status feasible
+    fridge#1    at (0, 0, 0) mm   fixed
+    box#1       at (700, 0, 0) mm   fixed
+    box#2       at (1200, 0, 0) mm   fixed
+    box#3       at (1700, 0, 0) mm   fixed
+    box#4       at (700, 400, 0) mm
+    box#5       at (1200, 400, 0) mm
+    box#6       at (1700, 400, 0) mm
+    late-box#1  at (0, 700, 0) mm
+    late-box#2  at (700, 800, 0) mm
+    late-box#3  at (1100, 800, 0) mm
+
+  The four loaded items keep their places; everything else, including the late
+  order, is planned around them.
+
+==============================================================================
+3. A fixed set that cannot hold is refused before any search
+==============================================================================
+  cannot_hold at /fixed_placements
+  invalid_fixed_placement: collision: fridge#1 with box#1
+
+==============================================================================
+4. A placement id that names another placement is refused
+==============================================================================
+  invalid_value at /fixed_placements/1/placement_id
+  invalid_fixed_placement: fixed_placements[1].placement_id must be "[\"van#1\",11200000,0,0,\"box\",\"LWH\"]"

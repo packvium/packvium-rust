@@ -1,0 +1,15 @@
+status:      best_found
+complete:    false
+termination: complete
+score:       [1, 1, 0, 810400, 360000]
+
+carton#1: 6 item(s), 3300 g payload, 0.189600 of the volume used
+  book#1     LWH  at (0, 0, 0) mm
+  book#2     WLH  at (210, 0, 0) mm
+  book#3     LWH  at (0, 0, 30) mm
+  book#4     WLH  at (210, 0, 30) mm
+  mug#1      HLW  at (0, 140, 0) mm
+  mug#2      HLW  at (100, 140, 0) mm
+  highest origin: 480000 ticks (1 mm = 16000 ticks)
+
+not packed: umbrella#1 -- no_compatible_container_dimensions: does not fit inside any offered container in any rotation

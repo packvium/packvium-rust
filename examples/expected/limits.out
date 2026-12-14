@@ -1,0 +1,87 @@
+
+==============================================================================
+1. Obstacles: wheel arches in the load space
+==============================================================================
+  flat floor         12 crates, 12 of them on the floor
+      at x =    0, y =    0 mm
+      at x =  400, y =    0 mm
+      at x =  800, y =    0 mm
+      at x = 1200, y =    0 mm
+      at x =    0, y =  400 mm
+      at x =  400, y =  400 mm
+      at x =  800, y =  400 mm
+      at x = 1200, y =  400 mm
+      at x =    0, y =  800 mm
+      at x =  400, y =  800 mm
+      at x =  800, y =  800 mm
+      at x = 1200, y =  800 mm
+  with wheel arches  12 crates, 10 of them on the floor
+      at x =    0, y =    0 mm
+      at x =  400, y =    0 mm
+      at x = 1200, y =    0 mm
+      at x =  800, y =  300 mm
+      at x =    0, y =  400 mm
+      at x =  400, y =  400 mm
+      at x = 1200, y =  400 mm
+      at x =    0, y =  800 mm
+      at x =  400, y =  800 mm
+      at x = 1200, y =  800 mm
+
+  The arches take two floor positions. One crate squeezes between them at
+  y = 300, and the other two go on top: all twelve still ship.
+
+==============================================================================
+2. Counts per container: max_items and tag_limits
+==============================================================================
+  six jars, no count limit   1 container(s) holding [6], 0 left out
+  six jars, max_items: 4     2 container(s) holding [4, 2], 0 left out
+  lithium: 2 per tote        3 container(s) holding [4, 2, 1], 0 left out
+
+==============================================================================
+3. Running out of containers
+==============================================================================
+  unlimited totes            3 container(s) holding [2, 2, 1], 0 left out
+  only 2 totes in stock      2 container(s) holding [2, 2], 1 left out
+      battery#5   container_inventory_exhausted
+  max_containers: 2          2 container(s) holding [2, 2], 1 left out
+      battery#5   container_inventory_exhausted
+
+  `quantity` is stock of one container type; `max_containers` caps the whole
+  answer across every type. Either way one battery is left out, the result says
+  so, and `pack_json` returns `Ok`: a limit reached is an answer, not a bad request.
+  Which instance stays behind, and the reason code it is given, is the search's
+  own account and can differ between engines; that one is left out does not.
+
+==============================================================================
+4. A load that overhangs its pallet
+==============================================================================
+  deck only                  1 container(s) holding [4], 1 left out
+      crate#1     no_compatible_container_dimensions
+  50 mm overhang allowed     1 container(s) holding [5], 0 left out
+      crate at (25, 25), support_ratio 0.903529: only the deck bears weight
+      declared 1200 x 800 mm, achieved 1250 x 850 mm
+
+  The pallet reports its declared size and the size the load reached. It is billed,
+  and handed up a nested level, at the larger of the two. A load the deck holds is
+  never overhung.
+
+==============================================================================
+5. Flat and gusseted bags
+==============================================================================
+  flat bag                   1 container(s) holding [2], 2 left out
+      book#3      container_inventory_exhausted
+      book#4      container_inventory_exhausted
+  25 mm side gusset          1 container(s) holding [3], 1 left out
+      book#4      container_inventory_exhausted
+
+  The flat bag closes over two books; the gusset takes a third.
+
+  gusseted, lying flat       0 container(s) holding [], 2 left out
+      jar#1       rotation_restricted
+      jar#2       rotation_restricted
+  gusseted, standing         1 container(s) holding [2], 0 left out
+      declared 300 x 200 x 120 mm, achieved 180 x 90 x 140 mm
+
+  `inner_dimensions` still echoes the declared L x W x H. Placements and
+  `achieved_dimensions` are in the standing frame, so 140 is the jars' height up
+  the bag. `standing` without `bottom_gusset_depth` is refused as a bad request.

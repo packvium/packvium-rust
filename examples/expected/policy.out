@@ -1,0 +1,14 @@
+
+no policy
+    tote#1         bleach, peas, flour
+
+policy, shipped from LAX2
+    tote#1         bleach
+    reefer-tote#1  flour, peas
+
+policy, shipped from SEA1
+    reefer-tote#1  peas, flour
+    left out: bleach#1 -- policy_rule
+      sea1-vented-hazmat@2: requires a container tagged 'vented', which none of the containers offered carries
+
+  The order and the totes never changed. Only the rulebook and the facility did.

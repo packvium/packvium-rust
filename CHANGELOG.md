@@ -4,6 +4,40 @@ What changed in `packvium` on crates.io, release by release. The format follows
 [Keep a Changelog](https://keepachangelog.com/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0]
+
+Fixes for compressible blocks, `single` ground contact and scorers, and stricter commerce input.
+
+### Added
+
+- **`fixed_placements`, `limits`, `serialization`, `extensions`, `stacking_groups` and `policy`
+  examples,** and `docs/GUIDE.md`, `docs/UPGRADING.md` and `docs/ERRORS.md` in the crate.
+- **`packvium_core::intelligence`:** Pareto reports, scenarios, recommendations, an outcome
+  ledger, holdout replay and revision outcomes, with the shared messages, in the Rust API only;
+  and `intelligence` and `rebalancing` examples.
+
+### Changed
+
+- **A number with a fractional part, or one past 2^53 − 1, in a policy predicate `value` or in
+  `request.context`** is refused with `expected an exact integer` at its path. A malformed quote
+  `tariff_version` or `as_of` is an input error, not `tariff_not_found`.
+- **Under `balanced` the engine tries one more start** that keeps the leftover floor area small,
+  and uses it only when it beats every other start. It costs about 8 to 17% CPU.
+- **An execution plan refuses a score entry that is not an exact integer.** 1.12 compared a
+  fractional score such as `1.5`.
+- **Building an execution plan from a malformed result names what is wrong:** a missing `position`, axis, `ticks`, `item_type` or `orientation` by its path (such
+  as `'position.y'`), and a `score` that is not a list as `score must be a list of exact
+  integers`.
+
+### Fixed
+
+- **The block solver stacked `compressible` items as rigid blocks under `quality`,** an answer
+  with a crush violation that its own validation refused.
+- **`ground_contact_rule: "single"` was broken** when a later block became the second supporter
+  of a plank already resting on one.
+- **The lattice fast path ran before a registered `CandidateScorer`,** so a scorer never ranked a
+  load of one item type.
+
 ## [1.12.0]
 
 The money ceiling covers sums, one name for unplaced items, and `exact_small` across containers.

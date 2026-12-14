@@ -1,0 +1,15 @@
+== carton ==
+   status: feasible
+   containers used: 2
+     box-l#1  holding 33 item(s), gross 15.500 kg
+     box-s#1  holding  7 item(s), gross 4.500 kg
+
+== pallet ==
+   status: feasible
+   containers used: 1
+     euro#1   holding  2 item(s), gross 45.000 kg
+
+2 carton(s) travelling on 1 pallet(s); every carton is on a pallet: true
+
+level beam 1: cartons ["long#1"], every carton on the pallet: false
+level beam 2: cartons ["single#1", "single#2"], every carton on the pallet: true

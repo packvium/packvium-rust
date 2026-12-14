@@ -19,7 +19,7 @@ use packvium_core::{
     Candidate, CandidateScorer, ConstraintDecision, Container, Dimensions, Item, ItemInstance,
     ItemOrderStrategy, Length, NestedLevel, NestedPackingRequest, PackResult, PackingConfig,
     PackingRequest, PackingResult, PlacementConstraint, Rotation, Solver, SolverContext,
-    SolverRegistry, Weight, pack_nested, pack_nested_with, pack_request,
+    SolverProfile, SolverRegistry, Weight, pack_nested, pack_nested_with, pack_request,
 };
 
 const MM: i64 = Length::TICKS_PER_MM;
@@ -963,6 +963,61 @@ fn an_empty_registry_still_packs_through_the_portfolio() {
         result.algorithm.solver, "grid",
         "the guard must not disable the fast path when no constraint is registered"
     );
+}
+
+/// Ranks the candidate farthest from the origin first (lower scores rank first), the
+/// opposite of the built-in far-corner key, so it moves the second cube of an empty box.
+#[derive(Debug)]
+struct FarFromOrigin;
+
+impl CandidateScorer for FarFromOrigin {
+    fn score(
+        &self,
+        _context: &SolverContext<'_>,
+        _item: &ItemInstance,
+        candidate: &Candidate,
+    ) -> i128 {
+        let origin = candidate.envelope_origin;
+        -i128::from(origin.x + origin.y + origin.z)
+    }
+}
+
+fn placement_origins(result: &PackingResult) -> Vec<(i64, i64, i64)> {
+    result
+        .containers
+        .iter()
+        .flat_map(|container| &container.placements)
+        .map(|placement| {
+            let origin = placement.envelope_origin;
+            (origin.x, origin.y, origin.z)
+        })
+        .collect()
+}
+
+#[test]
+fn the_uniform_lattice_fast_path_cannot_bypass_a_registered_scorer() {
+    for profile in [SolverProfile::Balanced, SolverProfile::Quality] {
+        // One item type, so the closed-form lattice would answer before any scorer ran.
+        let mut one_item_type = request(vec![item("a", 10)], vec![container("box", 100)]);
+        one_item_type.items[0].quantity = 2;
+        one_item_type.config.profile = profile;
+
+        let unscored = SolverRegistry::default()
+            .solve(&one_item_type)
+            .expect("both cubes fit");
+        let scored = SolverRegistry::default()
+            .with_scorer(Arc::new(FarFromOrigin))
+            .solve(&one_item_type)
+            .expect("both cubes fit");
+
+        assert!(scored.complete());
+        assert_ne!(scored.algorithm.solver, "grid", "{profile:?}");
+        assert_ne!(
+            placement_origins(&scored),
+            placement_origins(&unscored),
+            "a registered scorer must change where a one-type load is placed ({profile:?})"
+        );
+    }
 }
 
 #[test]

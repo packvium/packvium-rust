@@ -24,7 +24,7 @@
 //! `item_type`, `orientation` and `position.*.ticks` -- and never by `item_id`, which
 //! `conformance/canonical.py` drops as "an instance count rather than a semantic property".
 
-use serde_json::{Map, Number, Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{canonical_json, value_text};
 
@@ -54,71 +54,76 @@ fn fail<T>(message: impl Into<String>) -> PlanResult<T> {
     Err(ExecutionPlanError(message.into()))
 }
 
-/// A score vector as the result carries it. Terms are copied, never filtered: dropping one the
-/// adapter cannot read would shift every later index and misname the deciding axis.
-fn score_terms(value: Option<&Value>) -> Vec<Value> {
-    value.and_then(Value::as_array).cloned().unwrap_or_default()
+/// The refusal every engine gives for a field the reference is built from, named by its path
+/// inside the placement, so a null axis and a missing tick each name the field that is wrong.
+fn missing(path: &str) -> ExecutionPlanError {
+    ExecutionPlanError(format!(
+        "placement is missing a field the reference is built from: '{path}'"
+    ))
 }
 
-/// Terms compare by value, as the reference compares them: `1` and `1.0` are the same term.
-fn same_term(left: &Value, right: &Value) -> bool {
-    match (left.as_i64(), right.as_i64()) {
-        (Some(left), Some(right)) => left == right,
-        _ if left.is_number() && right.is_number() => left.as_f64() == right.as_f64(),
-        _ => left == right,
+/// `holder[key]`, refused when absent. O(1) expected.
+fn field<'a>(holder: &'a Map<String, Value>, key: &str, path: &str) -> PlanResult<&'a Value> {
+    holder.get(key).ok_or_else(|| missing(path))
+}
+
+/// `value` when it is a JSON object; a null or any other value is missing. O(1).
+fn object<'a>(value: &'a Value, path: &str) -> PlanResult<&'a Map<String, Value>> {
+    value.as_object().ok_or_else(|| missing(path))
+}
+
+/// A score entry or a coordinate in ticks, refused unless it is an exact integer. The reader
+/// keeps a literal with a fraction or an exponent a float, so `12.0` is refused as the
+/// reference refuses it; the value is spelled as the reference's `str()` spells it. O(1).
+fn exact_integer(value: &Value, what: &str) -> PlanResult<i64> {
+    // `as_i64` is `None` for a float, a boolean, a string and a null alike.
+    value
+        .as_i64()
+        .map_or_else(|| not_an_exact_integer(value, what), Ok)
+}
+
+fn not_an_exact_integer<T>(value: &Value, what: &str) -> PlanResult<T> {
+    fail(format!(
+        "{what} must be an exact integer, got {}",
+        value_text::repr(&Value::String(value_text::text(value)))
+    ))
+}
+
+/// A result's or an alternative's score: absent or null reads as empty, a list as its exact
+/// integers, and anything else is refused rather than read as empty. O(n) in the entries.
+fn scores(value: Option<&Value>) -> PlanResult<Vec<i64>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .map(|entry| exact_integer(entry, "score"))
+            .collect(),
+        Some(_) => fail("score must be a list of exact integers"),
     }
 }
 
-/// `alternative - winner`: exact for integers, IEEE for anything with a fraction.
-fn term_difference(winner: &Value, alternative: &Value) -> PlanResult<Value> {
-    if let (Some(chosen), Some(other)) = (winner.as_i64(), alternative.as_i64()) {
-        let difference = i128::from(other) - i128::from(chosen);
-        // Beyond i64 a difference is beyond 2^53 - 1 as well, and the writer refuses it.
-        let held =
-            i64::try_from(difference).unwrap_or(if difference < 0 { i64::MIN } else { i64::MAX });
-        return Ok(Value::from(held));
-    }
-    if !(winner.is_number() && alternative.is_number()) {
-        return fail("score terms that are not numbers cannot be subtracted");
-    }
-    let difference = alternative.as_f64().unwrap_or(0.0) - winner.as_f64().unwrap_or(0.0);
-    Ok(Number::from_f64(difference.clamp(-f64::MAX, f64::MAX)).map_or(Value::Null, Value::Number))
-}
-
-/// A reference two languages agree on, for one placement in one container.
+/// A reference two languages agree on, for one placement in one container. Checked in the
+/// reference's order: the placement, `position`, `item_type`, `orientation`, then each axis
+/// and its `ticks`, so a placement broken twice is refused for the same field in every engine.
 pub(crate) fn placement_reference(container_index: usize, placement: &Value) -> PlanResult<Value> {
-    let object = match placement.as_object() {
-        Some(object) => object,
-        None => return fail("a placement must be an object"),
-    };
+    let placement = object(placement, "placement")?;
+    let position = object(field(placement, "position", "position")?, "position")?;
+    let item_type = field(placement, "item_type", "item_type")?;
+    let orientation = field(placement, "orientation", "orientation")?;
     let mut ticks = Map::new();
     for axis in ["x", "y", "z"] {
-        match placement
-            .pointer(&format!("/position/{axis}/ticks"))
-            .and_then(Value::as_i64)
-        {
-            // `ticks` is the exact integer; `value`, which the same `exactScalar` also
-            // carries, is a rendering, and a reference built on it would depend on how a
-            // number was printed.
-            Some(number) => ticks.insert(axis.to_string(), json!(number)),
-            None => {
-                return fail(format!(
-                    "placement is missing a field the reference is built from: 'position.{axis}.ticks'"
-                ));
-            }
-        };
-    }
-    for required in ["item_type", "orientation"] {
-        if !object.contains_key(required) {
-            return fail(format!(
-                "placement is missing a field the reference is built from: '{required}'"
-            ));
-        }
+        let path = format!("position.{axis}");
+        let holder = object(field(position, axis, &path)?, &path)?;
+        let path = format!("{path}.ticks");
+        // `ticks` is the exact integer; `value`, which the same `exactScalar` also carries, is
+        // a rendering, and a reference built on it would depend on how a number was printed.
+        let number = exact_integer(field(holder, "ticks", &path)?, &path)?;
+        ticks.insert(axis.to_string(), json!(number));
     }
     Ok(json!({
         "container_index": container_index,
-        "item_type": object["item_type"].clone(),
-        "orientation": object["orientation"].clone(),
+        "item_type": item_type.clone(),
+        "orientation": orientation.clone(),
         "position_ticks": Value::Object(ticks),
     }))
 }
@@ -217,14 +222,21 @@ fn not_a_permutation(container_index: usize, placement_count: usize) -> Executio
 /// Never a blended number. The portfolio compared these lexicographically, so the first
 /// differing index *is* the decision; weighting the vector would replace a decision that
 /// was made with one that was not.
-fn first_difference(winner: &[Value], loser: &[Value]) -> PlanResult<Value> {
+fn first_difference(winner: &[i64], loser: &[i64]) -> PlanResult<Value> {
     for (index, (chosen, other)) in winner.iter().zip(loser).enumerate() {
-        if !same_term(chosen, other) {
+        if chosen != other {
+            let difference = i128::from(*other) - i128::from(*chosen);
+            // Beyond i64 a difference is beyond 2^53 - 1 as well, and the writer refuses it.
+            let held = i64::try_from(difference).unwrap_or(if difference < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            });
             return Ok(json!({
                 "index": index,
                 "winner": chosen,
                 "alternative": other,
-                "difference": term_difference(chosen, other)?,
+                "difference": held,
             }));
         }
     }
@@ -234,8 +246,8 @@ fn first_difference(winner: &[Value], loser: &[Value]) -> PlanResult<Value> {
     Ok(Value::Null)
 }
 
-fn alternative(index: usize, winner_score: &[Value], value: &Value) -> PlanResult<Value> {
-    let score = score_terms(value.get("score"));
+fn alternative(index: usize, winner_score: &[i64], value: &Value) -> PlanResult<Value> {
+    let score = scores(value.get("score"))?;
     let difference = first_difference(winner_score, &score)?;
     let summary = if difference.is_null() {
         "This option scored identically to the chosen one on every objective axis; \
@@ -310,7 +322,7 @@ pub(crate) fn build_plan(result: &Value, orders: &Value, ids: PlacementIds) -> P
         .get("containers")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
-    let winner_score = score_terms(result.get("score"));
+    let winner_score = scores(result.get("score"))?;
 
     let mut plan_containers = Vec::with_capacity(containers.len());
     for (index, container) in containers.iter().enumerate() {
@@ -598,34 +610,72 @@ mod tests {
         assert!(plan.contains("\"objective\":\"a\u{2028}b\""), "{plan}");
     }
 
-    #[test]
-    fn score_terms_are_copied_and_compared_by_value_never_filtered() {
-        let with_alternative = result()
-            .replace(
-                r#""score":[0,1,0,0,1000000]"#,
-                r#""score":[0,1.5,0,0,1000000]"#,
-            )
-            .replace(
-                r#""alternatives":[]"#,
-                r#""alternatives":[{"status":"feasible","score":[0.0,2,0,0,900000]}]"#,
-            );
-        let plan: Value =
-            serde_json::from_str(&build_plan_json(&with_alternative, "{}").unwrap()).unwrap();
-        assert_eq!(plan["facts"]["score"], json!([0, 1.5, 0, 0, 1000000]));
-        let difference = &plan["alternatives"][0]["facts"]["first_difference"];
-        assert_eq!(difference["index"], 1);
-        assert_eq!(difference["difference"], json!(0.5));
-        let summary = plan["alternatives"][0]["presentation"]["summary"]
-            .as_str()
-            .unwrap();
-        assert!(summary.contains("chosen 1.5, this 2."), "{summary}");
+    /// The result with `score` spelled as `score` (JSON text), refused with its message.
+    fn refused_for_score(score: &str) -> String {
+        let spelled = result().replace(
+            r#""score":[0,1,0,0,1000000]"#,
+            &format!(r#""score":{score}"#),
+        );
+        build_plan_json(&spelled, "{}").unwrap_err().0
+    }
 
-        let unsubtractable = result().replace(
+    #[test]
+    fn a_score_that_is_not_a_list_is_refused_rather_than_read_as_empty() {
+        for score in [r#""12""#, "5", r#"{"a":1}"#, "true"] {
+            assert_eq!(
+                refused_for_score(score),
+                "score must be a list of exact integers",
+                "{score}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_score_term_that_is_not_an_exact_integer_is_refused_as_the_reference_spells_it() {
+        // Python's `str()` of the term, quoted: a whole float is still a float.
+        for (score, got) in [
+            ("[0,1,0,1.5,1000000]", "'1.5'"),
+            ("[0,1,0,0,12.0]", "'12.0'"),
+            ("[0,1,0,0,1e16]", "'1e+16'"),
+            ("[true,1,0,0,1000000]", "'True'"),
+            ("[0,false,0,0,1000000]", "'False'"),
+            (r#"[0,"1",0,0,1000000]"#, "'1'"),
+            ("[0,null,0,0,1000000]", "'None'"),
+            (r#"[0,"it's",0,0,1000000]"#, r#""it's""#),
+        ] {
+            assert_eq!(
+                refused_for_score(score),
+                format!("score must be an exact integer, got {got}"),
+                "{score}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_score_reads_as_empty_and_an_alternative_score_is_checked_too() {
+        let plan: Value = serde_json::from_str(
+            &build_plan_json(
+                &result().replace(r#""score":[0,1,0,0,1000000]"#, r#""score":null"#),
+                "{}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["facts"]["score"], json!([]));
+        let with_alternative = result().replace(
             r#""alternatives":[]"#,
             r#""alternatives":[{"score":[0,"x",0,0,1000000]}]"#,
         );
-        let error = build_plan_json(&unsubtractable, "{}").unwrap_err();
-        assert!(error.0.contains("not numbers"), "{}", error.0);
+        let error = build_plan_json(&with_alternative, "{}").unwrap_err();
+        assert_eq!(error.0, "score must be an exact integer, got 'x'");
+    }
+
+    #[test]
+    fn a_difference_beyond_i64_is_held_at_its_bound_for_the_writer_to_refuse() {
+        let below = first_difference(&[i64::MAX], &[i64::MIN]).unwrap();
+        assert_eq!(below["difference"], json!(i64::MIN));
+        let above = first_difference(&[i64::MIN], &[i64::MAX]).unwrap();
+        assert_eq!(above["difference"], json!(i64::MAX));
     }
 
     #[test]
@@ -669,7 +719,56 @@ mod tests {
     #[test]
     fn a_placement_that_is_not_an_object_is_refused() {
         let error = placement_reference(0, &json!("cube")).unwrap_err();
-        assert!(error.0.contains("must be an object"), "{}", error.0);
+        assert_eq!(
+            error.0,
+            "placement is missing a field the reference is built from: 'placement'"
+        );
+    }
+
+    #[test]
+    fn each_malformed_placement_is_refused_for_the_field_the_reference_names() {
+        let missing = |path: &str| {
+            format!("placement is missing a field the reference is built from: '{path}'")
+        };
+        let ticks = |got: &str| format!("position.x.ticks must be an exact integer, got {got}");
+        for (pointer, value, message) in [
+            ("/position/x/ticks", Some(json!(12.7)), ticks("'12.7'")),
+            ("/position/x/ticks", Some(json!(12.0)), ticks("'12.0'")),
+            ("/position/x/ticks", Some(json!("12")), ticks("'12'")),
+            ("/position/x/ticks", Some(json!(true)), ticks("'True'")),
+            ("/position/x/ticks", Some(Value::Null), ticks("'None'")),
+            ("/position/x/ticks", None, missing("position.x.ticks")),
+            ("/position/y", Some(Value::Null), missing("position.y")),
+            ("/position/y", Some(json!([0])), missing("position.y")),
+            ("/position/z", None, missing("position.z")),
+            ("/position", Some(Value::Null), missing("position")),
+            ("/item_type", None, missing("item_type")),
+            ("/orientation", None, missing("orientation")),
+        ] {
+            let mut placement: Value = serde_json::from_str(&placement("cube", 0)).unwrap();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            let holder = placement
+                .pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            match value {
+                Some(value) => holder.insert(key.to_string(), value),
+                None => holder.remove(key),
+            };
+            let error = placement_reference(0, &placement).unwrap_err();
+            assert_eq!(error.0, message, "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_placement_broken_twice_is_refused_for_the_field_the_reference_checks_first() {
+        // `position` before `item_type`, and each axis before the next one's.
+        let mut placement: Value = serde_json::from_str(&placement("cube", 0)).unwrap();
+        let object = placement.as_object_mut().unwrap();
+        object.remove("item_type");
+        object.insert("position".to_string(), Value::Null);
+        let error = placement_reference(0, &placement).unwrap_err();
+        assert!(error.0.ends_with("'position'"), "{}", error.0);
     }
 
     #[test]

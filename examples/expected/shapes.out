@@ -1,0 +1,19 @@
+convex_hull -- two complementary wedges cut from one cube
+  as cuboids             2 container(s), 2 placed, 0 refused, unused volume 0 ppm
+  as hulls               1 container(s), 2 placed, 0 refused, unused volume 0 ppm
+
+convex_hull -- two copies of one wedge, turned to fit
+  six box rotations      2 container(s), 2 placed, 0 refused, unused volume 1000000 ppm
+  with -L-W+H            1 container(s), 2 placed, 0 refused, unused volume 0 ppm
+
+compressible -- a cushion that yields to the load above it
+  brick 101 kg           1 container(s), 2 placed, 0 refused, unused volume 123808 ppm
+  brick 102 kg           2 container(s), 2 placed, 0 refused, unused volume 1000000 ppm
+
+gusseted bag -- the same mailer with and without side gussets
+  flat bag               1 container(s), 2 placed, 2 refused, unused volume 822222 ppm
+  gusseted, 25 mm        1 container(s), 3 placed, 1 refused, unused volume 733333 ppm
+
+gusseted bag -- a pouch that stands on its bottom gusset
+  lying flat             0 container(s), 0 placed, 3 refused, unused volume 0 ppm
+  standing               1 container(s), 2 placed, 1 refused, unused volume 833333 ppm

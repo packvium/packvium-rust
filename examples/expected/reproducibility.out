@@ -1,0 +1,16 @@
+
+effort budget, 60 s fuse
+  termination:     "complete"
+  effort limit:    false
+  placed:          30 in 2 container(s), 0 left out
+  score:           [0,2,280,717624,1600000]
+  second run identical: true
+  artifact replay: "exact"
+
+a budget that binds
+  termination:     "effort_limit"
+  effort limit:    true
+  placed:          6 in 1 container(s), 24 left out
+  score:           [24,1,90,416666,800000]
+  second run identical: true
+  artifact replay: "exact"

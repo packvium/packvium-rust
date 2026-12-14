@@ -1,0 +1,32 @@
+
+door at the back (+x): stop 0 nearest the door
+  stop 2  hardware#1   x    0 mm  z   0 mm
+  stop 2  hardware#2   x  800 mm  z   0 mm
+  stop 1  pharmacy#1   x 1400 mm  z   0 mm
+  stop 0  bakery#1     x 2000 mm  z   0 mm
+  stop 0  bakery#2     x 2600 mm  z   0 mm
+  axles: front 912 kg, rear 717 kg
+
+door at the front (-x): the same route, mirrored
+  stop 0  bakery#1     x    0 mm  z   0 mm
+  stop 0  bakery#2     x  800 mm  z   0 mm
+  stop 1  pharmacy#1   x 1400 mm  z   0 mm
+  stop 2  hardware#1   x 2000 mm  z   0 mm
+  stop 2  hardware#2   x 2600 mm  z   0 mm
+  axles: front 798 kg, rear 831 kg
+
+an engine block, axles unrated
+  stop -  engine#1     x    0 mm  z   0 mm
+  stop -  parts#1      x  800 mm  z   0 mm
+  stop -  parts#2      x 1400 mm  z   0 mm
+  stop -  parts#3      x 2000 mm  z   0 mm
+  stop -  parts#4      x 2600 mm  z   0 mm
+  axles: front 1176 kg, rear 563 kg
+
+the same load, front axle rated 900 kg
+  stop -  parts#1      x    0 mm  z   0 mm
+  stop -  parts#2      x  800 mm  z   0 mm
+  stop -  parts#3      x 1400 mm  z   0 mm
+  stop -  engine#1     x 2000 mm  z   0 mm
+  stop -  parts#4      x 2600 mm  z   0 mm
+  axles: front 782 kg, rear 957 kg

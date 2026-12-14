@@ -1,0 +1,50 @@
+
+==============================================================================
+1. What the solver decided, kept apart from what a screen says
+==============================================================================
+  format:          packvium-execution-plan/v1
+  status:          best_found
+  containers used: 1
+  score:           [1,1,0,523250,650000]
+
+  Everything above is under `facts`: the solver's own answer, copied rather than
+  re-derived, so a system that reads only `facts` loses nothing it may rely on.
+
+==============================================================================
+2. The step order is computed from geometry and handed in
+==============================================================================
+  without an order: `order` is unavailable
+    -  printer
+    -  toner
+    -  toner
+    -  toner
+    -  toner
+
+  with an order:    `order` is loading
+    1. toner    LWH  at (6720000, 0, 0) ticks
+    2. toner    LWH  at (6720000, 0, 1600000) ticks
+    3. toner    LWH  at (6720000, 3840000, 0) ticks
+    4. toner    LWH  at (6720000, 1920000, 0) ticks
+    5. printer  LWH  at (0, 0, 0) ticks
+
+==============================================================================
+3. Every sentence names the fields it was built from
+==============================================================================
+  facts:        item_type="pallet-jack"
+                reason="no_compatible_container_dimensions" proof_level="proven"
+  presentation: Not packed: no_compatible_container_dimensions (proven).
+  cites:        ["unpacked_items[].reason","unpacked_items[].proof.level"]
+
+  `proven` is a claim about the search: no orientation of the pallet jack fits
+  any offered crate, so nothing needed to be tried. A sentence with no citation
+  would be one nobody can check, which is why `cites` is part of the format.
+
+==============================================================================
+4. The same result gives the same bytes, in every language
+==============================================================================
+  canonical form: 2061 bytes, built twice, identical: true
+    {"alternatives":[{"facts":{"alternative_index":0,"first_difference":...
+
+  That is a promise about the plan, not about the search: given the same result,
+  every engine's plan is byte-identical; given the same request, engines may
+  reach different valid packings, and each plan describes its own faithfully.

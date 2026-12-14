@@ -74,7 +74,7 @@ pub struct RevisionError {
 }
 
 impl RevisionError {
-    fn new(kind: RevisionErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: RevisionErrorCode, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -272,7 +272,7 @@ fn canonical(value: &Value) -> RevisionResult<String> {
     Ok(canonical_json::to_canonical_string(value)?)
 }
 
-fn digest(value: &Value) -> RevisionResult<String> {
+pub(crate) fn digest(value: &Value) -> RevisionResult<String> {
     let bytes = canonical(value)?;
     let hash = Sha256::digest(bytes.as_bytes());
     Ok(format!(

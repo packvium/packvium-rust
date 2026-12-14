@@ -1,0 +1,74 @@
+== The request is wrong: nothing was solved ==
+
+a negative measure
+    code:   invalid_request
+    reason: negative_measure
+    field:  "/items/0/dimensions/width"
+    detail: cannot be negative
+    shown:  invalid_request: /items/0/dimensions/width: cannot be negative
+
+a quantity below its minimum
+    code:   invalid_request
+    reason: below_minimum
+    field:  "/items/0/quantity"
+    detail: must be at least 1
+    shown:  invalid_request: /items/0/quantity: must be at least 1
+
+a mistyped value: a quantity sent as text
+    code:   invalid_request
+    reason: wrong_type
+    field:  "/items/0/quantity"
+    detail: must be an integer
+    shown:  invalid_request: /items/0/quantity: must be an integer
+
+a unit nobody uses
+    code:   invalid_request
+    reason: invalid_unit
+    field:  "/units/length"
+    detail: has an unknown unit "furlong"
+    shown:  invalid_request: /units/length: has an unknown unit "furlong"
+
+a value outside its closed set
+    code:   invalid_request
+    reason: not_allowed
+    field:  "/configuration/solver_profile"
+    detail: must be one of ["fast","balanced","quality","exact_small"]
+    shown:  invalid_request: /configuration/solver_profile: must be one of ["fast","balanced","quality","exact_small"]
+
+a missing required field
+    code:   invalid_request
+    reason: missing_field
+    field:  "/items/0/dimensions/height"
+    detail: is required
+    shown:  invalid_request: /items/0/dimensions/height: is required
+
+two fixed placements in the same spot
+    code:   invalid_fixed_placement
+    reason: cannot_hold
+    field:  "/fixed_placements"
+    detail: collision: jar#1 with jar#2
+    shown:  invalid_fixed_placement: collision: jar#1 with jar#2
+
+== Other refusals: each has its own code ==
+
+a combination this engine deliberately does not implement
+    code:   unsupported_feature
+    shown:  unsupported_feature: the Rust core does not yet implement container.pallet_overhang_limit+axles; the request was rejected instead of silently ignoring public fields
+
+JSON, but a string instead of an object
+    code:   invalid_request
+    reason: wrong_type
+    field:  ""
+    detail: must be an object
+    shown:  invalid_request: must be an object
+
+the bytes themselves are not JSON
+    code:   invalid_input
+    shown:  serialization error: EOF while parsing a list at line 1 column 11
+
+== Not an error: the request is fine, the jar is too tall ==
+
+a jar taller than the carton in every orientation
+    Ok: status "best_found", 2 item(s) left out
+      "jar#1" -- "no_compatible_container_dimensions"
+      "jar#2" -- "no_compatible_container_dimensions"
