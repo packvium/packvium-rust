@@ -11,7 +11,9 @@
 //! rules it skips. The check is the ordinary `IndependentValidator` run over the fixed set
 //! alone, without item accounting, because the free items have not been placed yet.
 
-use crate::canonical_json::{MAX_EXACT_MAGNITUDE, json_integer, json_spelling, spell_names};
+use crate::canonical_json::{
+    MAX_EXACT_MAGNITUDE, beyond_exact_range, json_integer, json_spelling, spell_names,
+};
 use crate::contact_graph::ContactGraph;
 use crate::error::{PackError, PackResult, RequestError};
 use crate::geometry::{Point, Rotation, ShapeType};
@@ -19,7 +21,7 @@ use crate::loads::calculate_top_loads;
 use crate::model::{placement_id, *};
 use crate::pallet_overhang::{Deck, floor_support};
 use crate::request_errors::orientation_refusal;
-use crate::units::{MeasureKind, Weight, measure_ticks};
+use crate::units::{MeasureKind, Overflowed, Weight, measure_ticks, overflowed_measure};
 use crate::validation::IndependentValidator;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,8 +132,8 @@ fn entry_shape_fault(
     if let Some(fault) = orientation_fault(&map["orientation"], map, place, field, hull_types) {
         return Some(fault);
     }
-    if map
-        .get("container_instance")
+    // A null instance or position is the default, as for every optional field (docs/ERRORS.md).
+    if stated(map, "container_instance")
         .is_some_and(|instance| json_integer(instance).is_none_or(|instance| instance < 1))
     {
         return fault(
@@ -139,7 +141,7 @@ fn entry_shape_fault(
             &format!("{field}/container_instance"),
         );
     }
-    if let Some(position) = map.get("position") {
+    if let Some(position) = stated(map, "position") {
         let place = format!("{place}.position");
         let field = format!("{field}/position");
         if let Some(fault) = point_shape_fault(position, &place, &field)
@@ -182,10 +184,8 @@ fn placement_id_fault(
 /// 2^53 - 1: such a coordinate has no canonical spelling, and no container holds it, so
 /// admission refuses the entry as `outside_container` and the id is not judged.
 fn expected_placement_id(map: &Map<String, Value>, unit: &str) -> Option<String> {
-    let instance = map
-        .get("container_instance")
-        .map_or(Some(1), json_integer)?;
-    let position = map.get("position");
+    let instance = stated(map, "container_instance").map_or(Some(1), json_integer)?;
+    let position = stated(map, "position");
     let mut ticks = [0_i64; 3];
     for (tick, axis) in ticks.iter_mut().zip(AXES) {
         if let Some(value) = position.and_then(|position| position.get(axis)) {
@@ -282,9 +282,19 @@ fn coordinate_fault(point: &Value, place: &str, field: &str, unit: &str) -> Opti
     })
 }
 
-/// A coordinate's ticks, or `None` when it is not a length: a fraction in binary floating
-/// point is not the decimal the caller wrote, and a unit must be stated as text.
+/// Where a coordinate past 2^53 - 1 ticks is read. Every container is at most 2^53 - 1 ticks
+/// on a side, so admission finds the entry outside its container, as the reference does with
+/// its exact integers (docs/ERRORS.md), and no sum of a position and a side overflows.
+const BEYOND_EXACT: i128 = MAX_EXACT_MAGNITUDE as i128 + 1;
+
+/// A coordinate's ticks, at most [`BEYOND_EXACT`], or `None` when it is not a length: a
+/// fraction in binary floating point is not the decimal the caller wrote, and a unit must be
+/// stated as text. A whole number past 2^53 - 1, or a measure past `i128`, is still a length.
 fn coordinate_ticks(value: &Value, unit: &str) -> Option<i128> {
+    if beyond_exact_range(value) {
+        let negative = value.as_f64().is_some_and(|float| float < 0.0);
+        return Some(if negative { -1 } else { BEYOND_EXACT });
+    }
     let refused = match value {
         Value::Number(number) => number.as_f64().is_some_and(|float| float.fract() != 0.0),
         Value::Object(map) => map.get("unit").is_some_and(|unit| !unit.is_string()),
@@ -293,7 +303,41 @@ fn coordinate_ticks(value: &Value, unit: &str) -> Option<i128> {
     if refused {
         return None;
     }
-    measure_ticks(value, unit, MeasureKind::Length).ok()
+    match measure_ticks(value, unit, MeasureKind::Length) {
+        Ok(ticks) => Some(ticks.min(BEYOND_EXACT)),
+        Err(_) => match overflowed_measure(value, unit, MeasureKind::Length, MAX_EXACT_MAGNITUDE) {
+            Overflowed::Beyond => Some(BEYOND_EXACT),
+            Overflowed::Negative => Some(-1),
+            Overflowed::Unreadable => None,
+        },
+    }
+}
+
+/// The value an optional entry field states: `None` when it is absent or null, which both mean
+/// the default.
+pub(crate) fn stated<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    map.get(key).filter(|value| !value.is_null())
+}
+
+/// An admitted entry's position in ticks, its missing axes 0, read as the shape check read it.
+pub(crate) fn fixed_position(point: Option<&Value>, unit: &str) -> PackResult<Point> {
+    let mut ticks = [0_i64; 3];
+    for (tick, axis) in ticks.iter_mut().zip(AXES) {
+        let Some(value) = point
+            .and_then(|point| point.get(axis))
+            .filter(|value| !value.is_null())
+        else {
+            continue;
+        };
+        *tick = coordinate_ticks(value, unit)
+            .and_then(|exact| i64::try_from(exact).ok())
+            .ok_or_else(|| PackError::InvalidInput(format!("position.{axis} is not a length")))?;
+    }
+    Ok(Point {
+        x: ticks[0],
+        y: ticks[1],
+        z: ticks[2],
+    })
 }
 
 fn malformed(fault: Fault) -> PackError {

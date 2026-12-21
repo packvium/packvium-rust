@@ -63,11 +63,11 @@ fn landed_charge(spec: &ContainerSpec, billed_ticks: i128) -> Res<i128> {
         if grams <= *bound {
             let base = (*price).max(
                 table
-                    .get_or("minimum_charge_minor", &zero)?
+                    .field("minimum_charge_minor", &zero)?
                     .py_int("minimum_charge_minor")?,
             );
             let permille = table
-                .get_or("fuel_surcharge_permille", &zero)?
+                .field("fuel_surcharge_permille", &zero)?
                 .py_int("fuel_surcharge_permille")?;
             return add(base, ceil_div(mul(base, permille)?, 1000)?);
         }
@@ -244,11 +244,11 @@ pub(crate) fn check_objective(
     issues: &mut Vec<Issue>,
 ) -> Res<Vec<i128>> {
     let empty = Json::Dict(Vec::new());
-    let configuration = request.get_or("configuration", &empty)?;
+    let configuration = request.field("configuration", &empty)?;
     let default_objective = Json::str_of("default");
-    let selected = configuration.get_or("objective", &default_objective)?;
+    let selected = configuration.field("objective", &default_objective)?;
     let reported_name = result.get_null("objective")?;
-    if (configuration.has("objective") || !reported_name.is_null())
+    if (!configuration.get_null("objective")?.is_null() || !reported_name.is_null())
         && !reported_name.py_eq(selected)
     {
         issues.push(Issue::new(
@@ -294,7 +294,7 @@ pub(crate) fn check_solver_selection(
 ) -> Res<()> {
     let empty = Json::Dict(Vec::new());
     let selected = request
-        .get_or("configuration", &empty)?
+        .field("configuration", &empty)?
         .get_or("solvers", &EMPTY_LIST)?;
     if !selected.truthy() {
         return Ok(());
@@ -364,7 +364,7 @@ pub(crate) fn check_groups(request: &Json, result: &Json, issues: &mut Vec<Issue
             group,
             add(
                 total,
-                raw.get_or("quantity", &Json::Int(1))?.int("quantity")?,
+                raw.field("quantity", &Json::Int(1))?.int("quantity")?,
             )?,
         )?;
     }
@@ -415,16 +415,16 @@ pub(crate) fn check_fixed_placements(
     let mut requested: HashMap<String, FixedKey> = HashMap::new();
     let empty_list = Json::List(Vec::new());
     for entry in request
-        .get_or("fixed_placements", &empty_list)?
+        .field("fixed_placements", &empty_list)?
         .list("fixed_placements")?
     {
         let container_id = format!(
             "{}#{}",
             py_str(entry.at("container_type")?),
-            py_str(entry.get_or("container_instance", &Json::Int(1))?),
+            py_str(entry.field("container_instance", &Json::Int(1))?),
         );
         let empty = Json::Dict(Vec::new());
-        let position = entry.get_or("position", &empty)?;
+        let position = entry.field("position", &empty)?;
         let zero = Json::Int(0);
         let mut key = vec![Json::Str(container_id), entry.at("item_type")?.clone()];
         for axis in ["x", "y", "z"] {

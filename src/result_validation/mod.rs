@@ -23,6 +23,7 @@ mod nonprintable;
 mod num;
 mod objective;
 mod placement_ids;
+mod policy;
 mod pyfmt;
 mod spec;
 mod stacking;
@@ -191,15 +192,15 @@ fn validate(request: &Json, result: &Json) -> Res<Vec<Issue>> {
     }
     let empty = Json::Dict(Vec::new());
     let unit = length_unit(request)?;
-    let configuration = request.get_or("configuration", &empty)?;
+    let configuration = request.field("configuration", &empty)?;
     let coordinates_required =
         configuration.flag("require_placement_coordinates", true, "configuration")?;
     let clearance = to_ticks(
-        configuration.get_or("clearance", &Json::Int(0))?,
+        configuration.field("clearance", &Json::Int(0))?,
         unit,
         LENGTH,
     )?;
-    let global_support = ratio_of(configuration.get_or("minimum_support_ratio", &Json::Int(0))?)?;
+    let global_support = ratio_of(configuration.field("minimum_support_ratio", &Json::Int(0))?)?;
     let items = spec::parse_items(request, unit)?;
     let containers = spec::parse_containers(request, unit)?;
 
@@ -217,7 +218,8 @@ fn validate(request: &Json, result: &Json) -> Res<Vec<Issue>> {
     facts::check_algorithm_metrics(&validated, &mut issues)?;
     facts::check_effort_budget(request, &validated, &mut issues)?;
     facts::check_result_facts(&validated, &mut issues)?;
-    let rules = accounting::container_tag_rules(request)?;
+    let policy_rules = policy::resolve(request);
+    let rules = policy::container_tag_rules(&policy_rules);
     let context = accounting::Context {
         items: &items,
         containers: &containers,
@@ -230,10 +232,9 @@ fn validate(request: &Json, result: &Json) -> Res<Vec<Issue>> {
     let fabricated = check_containers(
         &validated,
         result,
-        &items,
-        &containers,
-        clearance,
+        &context,
         global_support,
+        &policy_rules,
         &mut issues,
     )?;
     check_container_counts(&validated, configuration, &containers, &mut issues)?;
@@ -286,12 +287,12 @@ fn check_infeasible_proof(result: &Json, issues: &mut Vec<Issue>) -> Res<()> {
 fn check_containers(
     validated: &Json,
     reported: &Json,
-    items: &Ordered<spec::ItemSpec>,
-    containers: &Ordered<spec::ContainerSpec>,
-    clearance: i128,
+    context: &accounting::Context<'_>,
     global_support: num::Ratio,
+    policy_rules: &[policy::PolicyRule],
     issues: &mut Vec<Issue>,
 ) -> Res<Ordered<spec::ContainerSpec>> {
+    let (items, containers, clearance) = (context.items, context.containers, context.clearance);
     let mut fabricated = Ordered::default();
     let reported = reported.at("containers")?.list("result.containers")?;
     for (packed, original) in validated
@@ -320,6 +321,7 @@ fn check_containers(
             fabricated.insert(packed.at("id")?, spec.clone())?;
         }
         container::check_container(packed, &spec, items, clearance, global_support, issues)?;
+        policy::check(packed, &spec, items, policy_rules, issues)?;
         container::check_achieved_extent(packed, &spec, clearance, issues)?;
     }
     Ok(fabricated)

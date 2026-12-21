@@ -61,6 +61,14 @@ impl Json {
         Ok(self.get(key)?.unwrap_or(default))
     }
 
+    /// An optional request field as every engine reads it: absent or null is its default (F-9).
+    pub(crate) fn field<'a>(&'a self, key: &str, default: &'a Json) -> Res<&'a Json> {
+        Ok(self
+            .get(key)?
+            .filter(|value| !value.is_null())
+            .unwrap_or(default))
+    }
+
     /// Python's `d.get(key)`, absent reading as `None`.
     pub(crate) fn get_null(&self, key: &str) -> Res<&Json> {
         self.get_or(key, &NULL)

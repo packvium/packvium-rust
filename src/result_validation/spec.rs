@@ -198,16 +198,16 @@ pub(crate) fn parse_items(request: &Json, unit: &str) -> Res<Ordered<ItemSpec>> 
         let spec = ItemSpec {
             id: id.text("an item id")?.to_owned(),
             dimensions: dimensions(raw.at("dimensions")?, unit)?,
-            weight: to_ticks(raw.get_or("weight", &Json::Int(0))?, "g", WEIGHT)?,
-            quantity: raw.get_or("quantity", &Json::Int(1))?.clone(),
+            weight: to_ticks(raw.field("weight", &Json::Int(0))?, "g", WEIGHT)?,
+            quantity: raw.field("quantity", &Json::Int(1))?.clone(),
             allowed_rotations: rotations,
             stackable,
             must_be_on_floor,
             max_top_load: optional(raw, "max_top_load", |value| to_ticks(value, "g", WEIGHT))?,
-            minimum_support_ratio: ratio_of(raw.get_or("minimum_support_ratio", &Json::Int(0))?)?,
-            tags: tag_set(raw.get_or("tags", &EMPTY_LIST)?, "tags")?,
+            minimum_support_ratio: ratio_of(raw.field("minimum_support_ratio", &Json::Int(0))?)?,
+            tags: tag_set(raw.field("tags", &EMPTY_LIST)?, "tags")?,
             eligible_container_tags: tag_set(
-                raw.get_or("eligible_container_tags", &EMPTY_LIST)?,
+                raw.field("eligible_container_tags", &EMPTY_LIST)?,
                 "eligible_container_tags",
             )?,
             max_stacked_items: raw
@@ -216,7 +216,7 @@ pub(crate) fn parse_items(request: &Json, unit: &str) -> Res<Ordered<ItemSpec>> 
             ground_contact_rule: raw.get_null("ground_contact_rule")?.clone(),
             nesting_height: optional(raw, "nesting_height", |value| to_ticks(value, unit, LENGTH))?,
             incompatible_tags: tag_set(
-                raw.get_or("incompatible_tags", &EMPTY_LIST)?,
+                raw.field("incompatible_tags", &EMPTY_LIST)?,
                 "incompatible_tags",
             )?,
             stop_index: raw.get_null("stop_index")?.opt_int("stop_index")?,
@@ -270,17 +270,17 @@ pub(crate) fn parse_containers(request: &Json, unit: &str) -> Res<Ordered<Contai
             inner,
             access_directions: access_directions(raw)?,
             outer: optional(raw, "outer_dimensions", |value| dimensions(value, unit))?,
-            cost_minor: raw.get_or("cost_minor", &Json::Int(0))?.int("cost_minor")?,
+            cost_minor: raw.field("cost_minor", &Json::Int(0))?.int("cost_minor")?,
             max_payload: optional(raw, "max_payload", |value| to_ticks(value, "g", WEIGHT))?,
             max_items: raw.get_null("max_items")?.opt_int("max_items")?,
             quantity: raw.get_null("quantity")?.opt_int("quantity")?,
             obstacles: obstacles(raw, unit)?,
-            tags: tag_set(raw.get_or("tags", &EMPTY_LIST)?, "tags")?,
+            tags: tag_set(raw.field("tags", &EMPTY_LIST)?, "tags")?,
             tag_limits: tag_limits(raw)?,
             void_fill_reserve_ratio: ratio_of(
-                raw.get_or("void_fill_reserve_ratio", &Json::Int(0))?,
+                raw.field("void_fill_reserve_ratio", &Json::Int(0))?,
             )?,
-            tare_weight: to_ticks(raw.get_or("tare_weight", &Json::Int(0))?, "g", WEIGHT)?,
+            tare_weight: to_ticks(raw.field("tare_weight", &Json::Int(0))?, "g", WEIGHT)?,
             axles: optional(raw, "axles", |value| {
                 value
                     .list("axles")?
@@ -352,7 +352,7 @@ fn frame_and_deck(
 
 fn access_directions(raw: &Json) -> Res<Vec<&'static str>> {
     let declared = raw
-        .get_or("access_directions", &EMPTY_LIST)?
+        .field("access_directions", &EMPTY_LIST)?
         .list("access_directions")?;
     for direction in declared {
         direction.hash_key()?;
@@ -365,9 +365,9 @@ fn access_directions(raw: &Json) -> Res<Vec<&'static str>> {
 
 fn obstacles(raw: &Json, unit: &str) -> Res<Vec<Cuboid>> {
     let mut boxes = Vec::new();
-    for obstacle in raw.get_or("obstacles", &EMPTY_LIST)?.list("obstacles")? {
+    for obstacle in raw.field("obstacles", &EMPTY_LIST)?.list("obstacles")? {
         let additional = obstacle
-            .get_or("additional_boxes", &EMPTY_LIST)?
+            .field("additional_boxes", &EMPTY_LIST)?
             .list("additional_boxes")?;
         for component in std::iter::once(obstacle).chain(additional) {
             let empty = Json::Dict(Vec::new());
@@ -390,7 +390,7 @@ fn obstacles(raw: &Json, unit: &str) -> Res<Vec<Cuboid>> {
 /// `{str(tag): int(limit)}`, then sorted by tag as the reference iterates it.
 fn tag_limits(raw: &Json) -> Res<Vec<(String, i128)>> {
     let empty = Json::Dict(Vec::new());
-    let declared = raw.get_or("tag_limits", &empty)?;
+    let declared = raw.field("tag_limits", &empty)?;
     let pairs = declared
         .as_dict()
         .ok_or_else(|| MalformedResult::shape("tag_limits must be an object".to_owned()))?;

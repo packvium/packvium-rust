@@ -49,15 +49,19 @@ pub enum ParetoError {
     DuplicateEngine(String),
 }
 
-/// Refuse a `NaN` in one candidate's metrics, naming the candidate. `O(axes)`.
+/// Refuse a `NaN` in one candidate's metrics, naming the candidate. Every finite metric is
+/// admitted whatever its magnitude, and compared as the `f64` it is (the owner's decision
+/// of 2026-12-19: no range refusal). `O(axes)`.
 fn refuse_nan(metrics: &Metrics, location: &str) -> Result<(), ParetoError> {
-    match metrics.iter().find(|(_, value)| value.is_nan()) {
-        Some((axis, _)) => Err(ParetoError::NonFiniteMetric(format!(
-            "{location}: metric {} is NaN and cannot be compared",
-            quoted(axis)
-        ))),
-        None => Ok(()),
+    for (axis, value) in metrics {
+        if value.is_nan() {
+            return Err(ParetoError::NonFiniteMetric(format!(
+                "{location}: metric {} is NaN and cannot be compared",
+                quoted(axis)
+            )));
+        }
     }
+    Ok(())
 }
 
 /// One engine's result on one profile, already validated by the caller.

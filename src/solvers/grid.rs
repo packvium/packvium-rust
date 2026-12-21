@@ -107,6 +107,13 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
         // pricing ever entered the decision. Falling through to the general search lets
         // multiple starts run, each priced exactly by `score_solution`.
         || request.config.objective == "lowest_landed_cost"
+        // Under `lowest_cost` with types at different prices the general rounds
+        // build two container plans and keep the cheaper; the lattice commits to one.
+        || (request.config.objective == "lowest_cost"
+            && request
+                .containers
+                .iter()
+                .any(|container| container.cost_minor != request.containers[0].cost_minor))
         || request.items[0].group.is_some()
         || !request.items[0].tags.is_empty()
         || !request.items[0].eligible_container_tags.is_empty()

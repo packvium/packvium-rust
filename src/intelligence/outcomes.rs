@@ -20,10 +20,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 use thiserror::Error;
 
 use super::{quoted, quoted_list};
+use crate::canonical_json::json_integer;
 
 /// Every refusal this module makes. The message is the reference's, word for word.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -150,6 +151,66 @@ fn validate_payload(event_type: OutcomeEventType, payload: &Payload) -> Result<(
     )))
 }
 
+/// The payload with every integral number within plus or minus 2^53 - 1 read as the integer it
+/// is, so `5` and `5.0` are one value and `-0.0` is `0` (D-6, the admission commerce and
+/// revisions use). A number past that range is kept as it was given, an integer as an integer
+/// and a float as a float, and two numbers are one value when their exact values are equal
+/// ([`same_value`]): nothing is rounded, clamped or refused for its size (the owner's
+/// decision of 2026-12-19). `O(p)` for `p` payload fields.
+fn admitted_payload(payload: &Payload) -> Payload {
+    payload
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.clone(),
+                json_integer(value).map_or_else(|| value.clone(), Value::from),
+            )
+        })
+        .collect()
+}
+
+/// Whether two JSON values are one value: two numbers when their exact mathematical values are
+/// equal (an integer `2^60` equals the float `2.0 ** 60`, which `serde_json` calls different),
+/// anything else as `serde_json` compares it.
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => same_number(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_value(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(name, x)| b.get(name).is_some_and(|y| same_value(x, y)))
+        }
+        _ => left == right,
+    }
+}
+
+fn same_number(left: &Number, right: &Number) -> bool {
+    match (left.is_f64(), right.is_f64()) {
+        (false, false) => left == right,
+        (true, true) => left.as_f64() == right.as_f64(),
+        (true, false) => float_equals_integer(left.as_f64(), right),
+        (false, true) => float_equals_integer(right.as_f64(), left),
+    }
+}
+
+/// Whether a float is exactly the integer beside it. Every `i64` and `u64` fits an `i128`, and a
+/// float below 2^127 converts to one without rounding once it is whole.
+fn float_equals_integer(float: Option<f64>, integer: &Number) -> bool {
+    let integer = integer
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| integer.as_u64().map(i128::from));
+    float.is_some_and(|float| {
+        float.is_finite()
+            && float.fract() == 0.0
+            && float.abs() < 2f64.powi(127)
+            && integer == Some(float as i128)
+    })
+}
+
 /// The fields of an [`OutcomeEvent`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutcomeEventSpec {
@@ -164,9 +225,25 @@ pub struct OutcomeEventSpec {
 
 /// One immutable fact about one decision. A correction is a *new* event whose `supersedes`
 /// names this one's `event_id`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct OutcomeEvent {
     spec: OutcomeEventSpec,
+}
+
+/// Identical content: every field equal, the payload by [`same_value`].
+impl PartialEq for OutcomeEvent {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.spec, &other.spec);
+        a.event_id == b.event_id
+            && a.decision_id == b.decision_id
+            && a.event_type == b.event_type
+            && a.recorded_at == b.recorded_at
+            && a.supersedes == b.supersedes
+            && a.payload.len() == b.payload.len()
+            && a.payload
+                .iter()
+                .all(|(name, x)| b.payload.get(name).is_some_and(|y| same_value(x, y)))
+    }
 }
 
 impl OutcomeEvent {
@@ -187,7 +264,10 @@ impl OutcomeEvent {
             return invalid("an event cannot supersede itself");
         }
         validate_payload(spec.event_type, &spec.payload)?;
-        Ok(Self { spec })
+        let payload = admitted_payload(&spec.payload);
+        Ok(Self {
+            spec: OutcomeEventSpec { payload, ..spec },
+        })
     }
 
     pub fn event_id(&self) -> &str {
@@ -300,4 +380,31 @@ fn without_superseded(events: Vec<&OutcomeEvent>) -> Vec<&OutcomeEvent> {
         .into_iter()
         .filter(|event| !superseded.contains(event.event_id()))
         .collect()
+}
+
+#[cfg(test)]
+mod same_value_tests {
+    use super::same_value;
+    use serde_json::json;
+
+    #[test]
+    fn nested_values_are_compared_by_exact_number() {
+        let big = 1_u64 << 60;
+        assert!(same_value(
+            &json!([big, {"a": 5}]),
+            &json!([(big as f64), {"a": 5.0}])
+        ));
+        assert!(!same_value(&json!([big]), &json!([big, 1])));
+        assert!(!same_value(&json!({"a": big}), &json!({"a": big + 1})));
+        assert!(!same_value(&json!({"a": 1}), &json!({"b": 1})));
+        assert!(!same_value(&json!({"a": 1}), &json!({"a": 1, "b": 2})));
+    }
+
+    #[test]
+    fn two_floats_are_equal_only_when_their_values_are() {
+        assert!(same_value(&json!(1.5), &json!(1.5)));
+        assert!(!same_value(&json!(1.5), &json!(2.5)));
+        assert!(!same_value(&json!(0.5), &json!(0)));
+        assert!(same_value(&json!("x"), &json!("x")));
+    }
 }

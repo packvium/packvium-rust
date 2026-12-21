@@ -542,10 +542,6 @@ fn a_fixed_placement_that_is_not_the_schema_shape_is_refused_by_name() {
             "fixed_placements[0].position is a point object",
         ),
         (
-            json!([with("position", Value::Null)]),
-            "fixed_placements[0].position is a point object",
-        ),
-        (
             json!([with("position", json!({"x": "100", "w": "5", "a": "1"}))]),
             r#"fixed_placements[0].position cannot carry ["a","w"]"#,
         ),
@@ -588,12 +584,54 @@ fn a_fixed_placement_that_is_not_the_schema_shape_is_refused_by_name() {
 }
 
 #[test]
+fn a_null_instance_or_position_is_the_default() {
+    // F-11: null in an optional field is its default (docs/ERRORS.md), here instance 1 and the origin.
+    for key in ["container_instance", "position"] {
+        let mut stated = entry();
+        stated.as_object_mut().unwrap().remove(key);
+        let mut nulled = stated.clone();
+        nulled[key] = Value::Null;
+        let mut absent = default_request();
+        absent["fixed_placements"] = json!([stated]);
+        let mut null = default_request();
+        null["fixed_placements"] = json!([nulled]);
+        let absent = fixed_rows(&pack(&absent));
+        assert!(!absent.is_empty(), "{key}");
+        assert_eq!(fixed_rows(&pack(&null)), absent, "{key}");
+    }
+}
+
+#[test]
 fn an_integral_float_instance_and_an_absent_or_null_list_are_admitted() {
     assert!(admission(json!([with("container_instance", json!(1.0))])).is_ok());
     assert!(admission(Value::Null).is_ok());
     let mut data = default_request();
     data.as_object_mut().unwrap().remove("fixed_placements");
     assert!(pack_json(&data.to_string()).is_ok());
+}
+
+#[test]
+fn a_whole_json_number_past_2_53_is_outside_its_container_and_a_negative_one_is_malformed() {
+    for x in [
+        json!(9_007_199_254_740_992_u64),
+        json!(1u64 << 60),
+        json!(u64::MAX),
+        json!(1e300),
+    ] {
+        assert_eq!(
+            admission(json!([with("position", json!({"x": x}))])),
+            Err("invalid_fixed_placement: outside_container: cube#1".into()),
+            "{x}"
+        );
+    }
+    assert_eq!(
+        admission(json!([with("position", json!({"x": -(1i64 << 60)}))])),
+        Err("invalid_fixed_placement: fixed_placements[0].position.x cannot be negative".into())
+    );
+    assert_eq!(
+        admission(json!([with("position", json!({"x": "1e300"}))])),
+        Err("invalid_fixed_placement: fixed_placements[0].position.x is a measure".into())
+    );
 }
 
 #[test]

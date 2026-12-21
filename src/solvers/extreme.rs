@@ -1067,6 +1067,11 @@ pub(crate) fn pack_order_ranked(
 /// (docs/ALGORITHMS-AND-COMPLEXITY.md): at most `min(n, max_containers)` rounds of `c` trials.
 /// `fill` is the solver's own single-container search; `stops_round` lets a solver that guards
 /// its effort budget per trial end a round early without the other solvers paying for it.
+///
+/// Under `lowest_cost` the plan is built twice, ranking rounds by pieces seated and then by
+/// projected cost, and the cheaper kept: on 73 conformance requests each rule
+/// lost to the other somewhere, so keeping the better is never worse. That doubles the
+/// rounds for this objective only, and only when the second plan could cost less.
 pub(crate) fn fill_container_rounds<F>(
     request: &PackingRequest,
     deadline: &Deadline,
@@ -1074,6 +1079,96 @@ pub(crate) fn fill_container_rounds<F>(
     opened: &mut OpenedContainers,
     stops_round: impl Fn(&SolverMetrics) -> bool,
     mut fill: F,
+) where
+    F: FnMut(
+        Container,
+        usize,
+        &[ItemInstance],
+        &mut SolverMetrics,
+    ) -> (ContainerState, Vec<ItemInstance>),
+{
+    if request.config.objective != "lowest_cost" {
+        greedy_rounds(
+            request,
+            deadline,
+            metrics,
+            opened,
+            &stops_round,
+            &mut fill,
+            false,
+        );
+        return;
+    }
+    let start = opened.clone();
+    greedy_rounds(
+        request,
+        deadline,
+        metrics,
+        opened,
+        &stops_round,
+        &mut fill,
+        false,
+    );
+    let stopped =
+        |metrics: &SolverMetrics| deadline.expired() || deadline.effort_stops(request, metrics);
+    if stopped(metrics) || !projected_cost_can_beat(&opened.packed, &request.containers) {
+        return;
+    }
+    let mut projected = start;
+    greedy_rounds(
+        request,
+        deadline,
+        metrics,
+        &mut projected,
+        &stops_round,
+        &mut fill,
+        true,
+    );
+    if stopped(metrics) {
+        return;
+    }
+    if plan_score(&projected, &request.config) < plan_score(opened, &request.config) {
+        *opened = projected;
+    }
+}
+
+/// Whether the projected-cost plan could cost less than `packed`: not when every
+/// type costs the same and none is made to measure, nor when `packed` already costs no
+/// more than the cheapest type. O(c + p).
+fn projected_cost_can_beat(packed: &[PackedContainer], containers: &[Container]) -> bool {
+    let cheapest = containers
+        .iter()
+        .map(|container| container.cost_minor)
+        .min()
+        .unwrap_or(0);
+    let priced_alike = containers
+        .iter()
+        .all(|container| container.cost_minor == cheapest && container.made_to_measure.is_none());
+    let spent: i128 = packed
+        .iter()
+        .map(|packed| i128::from(packed.container.cost_minor))
+        .sum();
+    !priced_alike && spent > i128::from(cheapest)
+}
+
+/// The objective's score of a plan, its remaining items counted unpacked.
+fn plan_score(plan: &OpenedContainers, config: &PackingConfig) -> Vec<i128> {
+    let unpacked = plan
+        .remaining
+        .iter()
+        .map(|instance| UnpackedItem::new(instance.clone(), "search_exhausted".into(), Vec::new()))
+        .collect::<Vec<_>>();
+    score_solution(&plan.packed, &unpacked, config)
+}
+
+fn greedy_rounds<F>(
+    request: &PackingRequest,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+    opened: &mut OpenedContainers,
+    stops_round: &impl Fn(&SolverMetrics) -> bool,
+    fill: &mut F,
+    projected_cost: bool,
 ) where
     F: FnMut(
         Container,
@@ -1102,7 +1197,7 @@ pub(crate) fn fill_container_rounds<F>(
                 request,
                 deadline,
                 metrics,
-                &mut fill,
+                &mut *fill,
             );
             if state.packed.placements.is_empty() {
                 continue;
@@ -1112,6 +1207,7 @@ pub(crate) fn fill_container_rounds<F>(
                 next.len(),
                 opened.remaining.len(),
                 &request.config,
+                projected_cost,
             );
             if best.as_ref().is_none_or(|best| key < best.ordering_key) {
                 best = Some(ContainerTrial {
@@ -1203,7 +1299,13 @@ where
             if next.is_empty() {
                 return (state, next, trials);
             }
-            let key = container_selection_key(&state, next.len(), remaining.len(), &request.config);
+            let key = container_selection_key(
+                &state,
+                next.len(),
+                remaining.len(),
+                &request.config,
+                false,
+            );
             if best.as_ref().is_none_or(|best| key < best.ordering_key) {
                 best = Some(ContainerTrial {
                     state,
@@ -3637,6 +3739,7 @@ pub(super) fn container_selection_key(
     remaining_after: usize,
     remaining_before: usize,
     config: &PackingConfig,
+    projected_cost: bool,
 ) -> (Vec<i128>, String) {
     let packed = &state.packed;
     let container = &packed.container;
@@ -3691,8 +3794,13 @@ pub(super) fn container_selection_key(
     // next. Placing more is the sounder proxy for finishing in fewer containers, and
     // putting it after the ratio keys measurably regressed
     // `regression-cumulative-weight-never-exceeds-max-payload`.
+    // `lowest_cost` keys are Python's: the default selector's (pieces seated, then price,
+    // then volume left) and, for the second plan, the price of opening this container as
+    // often as the round's items would need.
+    let unused = volume - packed.used_volume();
     let key = match config.objective.as_str() {
-        "lowest_cost" => vec![cost, containers_needed, -placed, unused_ppm, height_ppm],
+        "lowest_cost" if projected_cost => vec![cost * containers_needed, -placed, cost, unused],
+        "lowest_cost" => vec![-placed, cost, unused],
         "shipping_cost" => vec![billable, containers_needed, -placed, unused_ppm, height_ppm],
         // Landed cost ranks by the money `score_solution` will actually charge for this
         // container, not by the billed weight it is derived from. The two order

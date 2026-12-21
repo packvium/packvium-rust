@@ -384,11 +384,16 @@ fn a_rule_some_container_satisfies_rules_nothing_out() {
 }
 
 #[test]
-fn a_container_tag_that_cannot_be_hashed_is_refused() {
+/// A rule an engine would refuse as written is skipped, not judged (owner decision
+/// 2026-12-16): a list where the container tag belongs makes the rule unreadable.
+fn a_rule_whose_container_tag_is_not_a_string_is_skipped() {
     let mut cold_chain = rule(json!({}));
     cold_chain["require_container_tag"]["container_tag"] = json!(["cold"]);
     let (request, result) = policy_scene(json!({"as_of": 0, "rules": [cold_chain]}));
-    assert_eq!(refusal(&request, &result).message, "a list is unhashable");
+    assert_eq!(
+        issue_detail(&request, &result, "invalid_proven_reason"),
+        [NO_RULE]
+    );
 }
 
 #[test]
@@ -402,12 +407,14 @@ fn a_policy_whose_rules_are_not_a_list_declares_no_rule() {
 }
 
 #[test]
-fn a_rule_whose_applies_to_is_not_an_object_is_refused() {
+/// Skipped rather than refused, as the rule an engine would refuse.
+fn a_rule_whose_applies_to_is_not_an_object_is_skipped() {
     let (request, result) =
         policy_scene(json!({"as_of": 0, "rules": [rule(json!({"applies_to": [1]}))]}));
-    let refused = refusal(&request, &result);
-    assert_eq!(refused.kind, RefusalKind::Shape);
-    assert_eq!(refused.message, "applies_to must be an object");
+    assert_eq!(
+        issue_detail(&request, &result, "invalid_proven_reason"),
+        [NO_RULE]
+    );
 }
 
 /// The proven-reason checks read the item's declaration; an undeclared type has none to

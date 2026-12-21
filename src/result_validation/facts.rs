@@ -91,7 +91,7 @@ pub(crate) fn check_effort_budget(
     };
     let empty = Json::Dict(Vec::new());
     let budget = request
-        .get_or("configuration", &empty)?
+        .field("configuration", &empty)?
         .get_null("effort_budget")?;
     if budget.is_null() {
         if effort_limited {

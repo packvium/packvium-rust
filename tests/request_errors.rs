@@ -5,7 +5,10 @@
 //! case with the Python reference; this suite pins representative reasons from outside
 //! through `pack_json`, and the boundaries of what is and is not wrapped.
 
-use packvium_core::{PackError, RequestError, pack_json};
+use packvium_core::{
+    Container, Dimensions, Item, Length, PackError, PackingConfig, PackingRequest, RequestError,
+    Weight, pack_json, pack_request,
+};
 use serde_json::{Value, json};
 
 fn base() -> Value {
@@ -903,6 +906,237 @@ fn rebalance_refuses_an_oversized_hull() {
         Err(PackError::InvalidRequest(error)) => {
             assert_eq!(error.reason(), "above_maximum");
             assert_eq!(error.field(), "/items/0/hull_vertices");
+        }
+        other => panic!("expected a request error, got {other:?}"),
+    }
+}
+
+/// An integer literal longer than an `f64` holds is still answered by its sign, as
+/// the reference answers it, and reading it costs time linear in its length.
+#[test]
+fn a_long_integer_literal_is_refused_by_its_sign_at_any_length() {
+    let text = base().to_string();
+    for digits in [21, 308, 309, 4_301, 1 << 20] {
+        for (sign, reason) in [("", "above_maximum"), ("-", "below_minimum")] {
+            let literal = format!("{sign}1{}", "0".repeat(digits - 1));
+            let request = text.replacen(
+                "\"quantity\":2,\"weight\"",
+                &format!("\"quantity\":{literal},\"weight\""),
+                1,
+            );
+            let started = std::time::Instant::now();
+            let Err(PackError::InvalidRequest(error)) = pack_json(&request) else {
+                panic!("{sign}{digits} digits must be refused as a request error");
+            };
+            assert_eq!(
+                (error.reason(), error.field()),
+                (reason, "/items/0/quantity"),
+                "{sign}{digits} digits"
+            );
+            assert!(
+                started.elapsed().as_secs_f64() < 2.0,
+                "{sign}{digits} digits in linear time"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fraction_past_the_largest_double_is_refused_by_its_field_rule() {
+    // Python reads it as an infinity: `wrong_type` for an integer, past a ratio's ceiling, and
+    // the pointer-less `invalid_value` where no rule names it; serde reads no infinity at all.
+    const ITEM_QUANTITY: &str = "\"quantity\":2,\"weight\"";
+    let text = base().to_string();
+    let megabyte = format!("1{}.5", "0".repeat(1 << 20));
+    for (member, reason, pointer) in [
+        (
+            "\"quantity\":1e999".to_string(),
+            "wrong_type",
+            "/items/0/quantity",
+        ),
+        (
+            "\"quantity\":-2.5e308".to_string(),
+            "wrong_type",
+            "/items/0/quantity",
+        ),
+        (
+            format!("\"quantity\":{megabyte}"),
+            "wrong_type",
+            "/items/0/quantity",
+        ),
+        (
+            "\"quantity\":1.7976931348623158e308".to_string(),
+            "above_maximum",
+            "/items/0/quantity",
+        ),
+        (
+            "\"priority\":1e999,\"quantity\":2".to_string(),
+            "invalid_value",
+            "",
+        ),
+    ] {
+        let request = text.replacen(ITEM_QUANTITY, &format!("{member},\"weight\""), 1);
+        let shown = &member[..member.len().min(40)];
+        let Err(PackError::InvalidRequest(error)) = pack_json(&request) else {
+            panic!("{shown} must be refused as a request error");
+        };
+        assert_eq!(
+            (error.reason(), error.field()),
+            (reason, pointer),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn an_infinity_inside_metadata_packs_as_the_reference_does() {
+    let mut request = base();
+    request["metadata"] = serde_json::json!({"n": "MARK"});
+    let text = request.to_string().replacen("\"MARK\"", "-1e999", 1);
+    let result = pack_json(&text).expect("metadata is never read");
+    assert!(
+        !result.contains("562949953421311"),
+        "the stand-in is never echoed"
+    );
+}
+
+const UNITS_PAST_THE_CEILING: &str =
+    "invalid_request: /items: must hold at most 1000000 units in all";
+
+#[test]
+fn units_past_the_ceiling_in_all_are_refused_before_any_solve() {
+    let mut one = base();
+    one["items"][0]["quantity"] = json!(1_000_001);
+    let mut two = base();
+    two["items"][0]["quantity"] = json!(600_000);
+    let mut second = two["items"][0].clone();
+    second["id"] = json!("second-cube");
+    second["quantity"] = json!(400_001);
+    two["items"].as_array_mut().expect("a list").push(second);
+    for request in [one, two] {
+        let error = refused(&request);
+        assert_eq!(
+            outcome(&error),
+            (
+                "invalid_request",
+                "above_maximum",
+                "/items",
+                UNITS_PAST_THE_CEILING.to_owned()
+            )
+        );
+    }
+}
+
+#[test]
+fn a_typed_request_past_the_units_ceiling_is_refused_as_the_json_path_does() {
+    let side = |millimetres: i64| Length(millimetres * Length::TICKS_PER_MM);
+    let cube = Dimensions {
+        length: side(100),
+        width: side(100),
+        height: side(100),
+    };
+    let box_ = Dimensions {
+        length: side(200),
+        width: side(100),
+        height: side(200),
+    };
+    let request = PackingRequest {
+        items: vec![
+            Item::new("cube", cube, Weight(Weight::TICKS_PER_G), 600_000),
+            Item::new("second-cube", cube, Weight(Weight::TICKS_PER_G), 400_001),
+        ],
+        containers: vec![Container::new("box", box_)],
+        config: PackingConfig::default(),
+        output_length_unit: "mm".into(),
+        output_weight_unit: "g".into(),
+        catalog_versions_used: Vec::new(),
+        currency: None,
+        fixed_placements: Vec::new(),
+        fixed_containers: Vec::new(),
+    };
+    match pack_request(&request) {
+        Err(PackError::InvalidRequest(error)) => {
+            assert_eq!(error.to_string(), UNITS_PAST_THE_CEILING);
+        }
+        other => panic!("expected a request error, got {other:?}"),
+    }
+}
+
+const BILLED_PAST_THE_CEILING: &str = "invalid_request: /containers: must bill at most 9223372036854775807 weight ticks in all across the containers the items can open";
+
+/// A billing objective with a divisor of one, in millimetres and pounds: a 1,000 mm cube bills
+/// about 3.6 x 10^18 weight ticks.
+fn billed_in_mm_and_lb(side_mm: &str, containers: u64, items: u64) -> Value {
+    let mut request = base();
+    request["configuration"] = json!({
+        "solver_profile": "fast", "objective": "shipping_cost", "dimensional_weight_divisor": 1,
+        "dimensional_weight_length_unit": "mm", "dimensional_weight_weight_unit": "lb"});
+    request["containers"][0]["quantity"] = json!(containers);
+    request["containers"][0]["inner_dimensions"] =
+        json!({"length": side_mm, "width": side_mm, "height": side_mm});
+    request["items"][0]["quantity"] = json!(items);
+    request
+}
+
+#[test]
+fn a_billed_weight_past_the_ceiling_is_refused_before_any_solve() {
+    for request in [
+        billed_in_mm_and_lb("2000", 1, 2),
+        billed_in_mm_and_lb("1000", 3, 3),
+    ] {
+        let error = refused(&request);
+        assert_eq!(
+            outcome(&error),
+            (
+                "invalid_request",
+                "above_maximum",
+                "/containers",
+                BILLED_PAST_THE_CEILING.to_owned()
+            )
+        );
+    }
+}
+
+#[test]
+fn a_billed_weight_under_the_ceiling_or_without_a_billing_objective_is_admitted() {
+    let under = billed_in_mm_and_lb("1000", 1, 2);
+    assert!(pack_json(&under.to_string()).is_ok());
+    let mut unbilled = billed_in_mm_and_lb("2000", 1, 2);
+    unbilled["configuration"]["objective"] = json!("default");
+    assert!(pack_json(&unbilled.to_string()).is_ok());
+}
+
+#[test]
+fn a_typed_request_past_the_billed_weight_ceiling_is_refused_as_the_json_path_does() {
+    let side = |millimetres: i64| Length(millimetres * Length::TICKS_PER_MM);
+    let cube = |millimetres: i64| Dimensions {
+        length: side(millimetres),
+        width: side(millimetres),
+        height: side(millimetres),
+    };
+    let mut container = Container::new("box", cube(2000));
+    container.quantity = Some(1);
+    let config = PackingConfig {
+        objective: "shipping_cost".into(),
+        dimensional_weight_divisor: Some(1),
+        dimensional_weight_length_unit: "mm".into(),
+        dimensional_weight_weight_unit: "lb".into(),
+        ..PackingConfig::default()
+    };
+    let request = PackingRequest {
+        items: vec![Item::new("cube", cube(100), Weight(Weight::TICKS_PER_G), 2)],
+        containers: vec![container],
+        config,
+        output_length_unit: "mm".into(),
+        output_weight_unit: "g".into(),
+        catalog_versions_used: Vec::new(),
+        currency: None,
+        fixed_placements: Vec::new(),
+        fixed_containers: Vec::new(),
+    };
+    match pack_request(&request) {
+        Err(PackError::InvalidRequest(error)) => {
+            assert_eq!(error.to_string(), BILLED_PAST_THE_CEILING);
         }
         other => panic!("expected a request error, got {other:?}"),
     }

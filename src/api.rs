@@ -10,6 +10,7 @@ use crate::pallet_overhang::{OverhangLimit, needs_solving_frame, solving_frame};
 use crate::policy::{PolicyConstraint, PolicyRuleSet};
 use crate::rebalance::rebalance_weight;
 use crate::request_errors;
+use crate::request_text::request_json_value;
 use crate::solver::{PlacementConstraint, SolverRegistry};
 use crate::solvers::{SupportReplay, support_can_refuse};
 use crate::units::{Length, Weight, output_length_unit};
@@ -43,10 +44,13 @@ impl Default for ExecutionOptions {
 
 /// [`pack_json`] with explicit [`ExecutionOptions`].
 pub fn pack_json_with(input: &str, options: ExecutionOptions) -> PackResult<String> {
-    let value: Value = serde_json::from_str(input)?;
-    let mut request = request_from_json(&value)?;
+    let read = request_json_value(input)?;
+    let value = &read.value;
+    let mut request = request_from_json(value)?;
     request.config.parallel = options.parallel;
-    let result = pack_request_with_policy(&request, &PolicyRuleSet::parse(value.get("policy"))?)?;
+    let policy = PolicyRuleSet::parse(value.get("policy"))?;
+    read.refuse_infinity()?;
+    let result = pack_request_with_policy(&request, &policy)?;
     Ok(result.to_json_string(
         &request.output_length_unit,
         &request.output_weight_unit,
@@ -61,8 +65,9 @@ pub fn rebalance_json(
     result_input: &str,
     max_moves: usize,
 ) -> PackResult<String> {
-    let request_value: Value = serde_json::from_str(request_input)?;
-    let request = request_from_json(&request_value)?;
+    let read = request_json_value(request_input)?;
+    let request = request_from_json(&read.value)?;
+    read.refuse_infinity()?;
     validate_request(&request)?;
     // A result's coordinates are in each pallet's and standing bag's solving frame (,
     //).
@@ -2054,8 +2059,7 @@ fn parse_fixed_placement(value: &Value, unit: &str) -> PackResult<FixedPlacement
     let map = value
         .as_object()
         .ok_or_else(|| PackError::InvalidInput("fixed placement must be object".into()))?;
-    let instance = map
-        .get("container_instance")
+    let instance = crate::fixed::stated(map, "container_instance")
         .map_or(Some(1), json_integer)
         .ok_or_else(|| PackError::InvalidInput("container_instance counts from 1".into()))?;
     Ok(FixedPlacement {
@@ -2064,7 +2068,7 @@ fn parse_fixed_placement(value: &Value, unit: &str) -> PackResult<FixedPlacement
         // An instance past a 32-bit target's address space names no container it can open;
         // the contiguity check refuses it there as it refuses any other gap.
         container_instance: usize::try_from(instance).unwrap_or(usize::MAX),
-        position: parse_point(map.get("position"), unit)?,
+        position: crate::fixed::fixed_position(map.get("position"), unit)?,
         rotation: map
             .get("orientation")
             .and_then(Value::as_str)
@@ -2374,7 +2378,59 @@ fn validate_request(request: &PackingRequest) -> PackResult<()> {
         }
     }
     refuse_routes_beside_pallets(request)?;
-    refuse_excessive_money(request)
+    refuse_excessive_money(request)?;
+    request_errors::total_item_units(request.items.iter().map(|item| item.quantity as i128))?;
+    refuse_excessive_billed_weight(request)?;
+    Ok(())
+}
+
+/// on a typed request: the weight a billing score can sum stays within
+/// `MAX_WEIGHT_TICKS`, matching the JSON path. `O(c log c)`.
+fn refuse_excessive_billed_weight(request: &PackingRequest) -> PackResult<()> {
+    let config = &request.config;
+    let Some(divisor) = config.dimensional_weight_divisor else {
+        return Ok(());
+    };
+    if !request_errors::BILLING_OBJECTIVES.contains(&config.objective.as_str()) {
+        return Ok(());
+    }
+    let sides = |dimensions: &Dimensions| {
+        [
+            i128::from(dimensions.length.0),
+            i128::from(dimensions.width.0),
+            i128::from(dimensions.height.0),
+        ]
+    };
+    let stock: Vec<(Option<i128>, i128)> = request
+        .containers
+        .iter()
+        .map(|container| {
+            let overhang = container.pallet_overhang_limit.map_or([0, 0], |limit| {
+                [i128::from(limit.length.0), i128::from(limit.width.0)]
+            });
+            let box_ = request_errors::billable_box(
+                sides(&container.inner_dimensions),
+                container.outer_dimensions.as_ref().map(sides),
+                overhang,
+            );
+            let billed = request_errors::capped_dimensional_weight(
+                box_,
+                divisor,
+                &config.dimensional_weight_length_unit,
+                &config.dimensional_weight_weight_unit,
+            ) + i128::from(container.tare_weight.0);
+            (container.quantity.map(|quantity| quantity as i128), billed)
+        })
+        .collect();
+    let item_count = request.items.iter().map(|item| item.quantity as i128).sum();
+    let item_weight = request
+        .items
+        .iter()
+        .map(|item| i128::from(item.weight.0).saturating_mul(item.quantity as i128))
+        .fold(0_i128, i128::saturating_add);
+    let cap = config.max_containers.map(|cap| cap as i128);
+    request_errors::total_billed_weight(item_count, item_weight, &stock, cap)?;
+    Ok(())
 }
 
 /// M3 on a typed request: the most money the containers `request.items` can open could sum to
@@ -2623,18 +2679,10 @@ fn saturate_into<T: TryInto<U>, U>(value: T, ceiling: U) -> U {
 
 /// The request's `seed`, negative ones included; 42 only when none is given.
 ///
-/// A seed past `i64::MAX` is kept as its residue modulo `SEED_MODULUS`, the only part of
-/// it any engine's shuffle reads, so it still draws the orders Python and PHP draw.
+/// Admission has already held it to an exact integer within plus or minus 2^53 - 1 (D-5,
+///), so `7.0` is read the way `json_integer` admits it: as 7.
 fn seed_field(map: &Map<String, Value>) -> i64 {
-    let Some(seed) = map.get("seed") else {
-        return 42;
-    };
-    seed.as_i64()
-        .or_else(|| {
-            seed.as_u64()
-                .map(|seed| (seed % SEED_MODULUS.unsigned_abs()) as i64)
-        })
-        .unwrap_or(42)
+    map.get("seed").and_then(json_integer).unwrap_or(42)
 }
 
 fn string_set(value: Option<&Value>) -> BTreeSet<String> {
@@ -4038,6 +4086,118 @@ mod signed_rotation_tests {
             assert_eq!(
                 refused.to_string(),
                 "invalid_request: /items/0/hull_vertices: must have at most 32 vertices"
+            );
+        }
+    }
+}
+
+/// and on a typed request: the same two rules, reached without packing.
+#[cfg(test)]
+mod typed_admission_ceiling_tests {
+    use super::*;
+
+    fn cube(millimetres: i64) -> Dimensions {
+        let side = Length(millimetres * Length::TICKS_PER_MM);
+        Dimensions {
+            length: side,
+            width: side,
+            height: side,
+        }
+    }
+
+    fn request(
+        quantities: &[u64],
+        containers: Vec<Container>,
+        config: PackingConfig,
+    ) -> PackingRequest {
+        PackingRequest {
+            items: quantities
+                .iter()
+                .enumerate()
+                .map(|(index, quantity)| {
+                    Item::new(
+                        format!("cube-{index}"),
+                        cube(100),
+                        Weight(Weight::TICKS_PER_G),
+                        *quantity as usize,
+                    )
+                })
+                .collect(),
+            containers,
+            config,
+            output_length_unit: "mm".into(),
+            output_weight_unit: "g".into(),
+            catalog_versions_used: Vec::new(),
+            currency: None,
+            fixed_placements: Vec::new(),
+            fixed_containers: Vec::new(),
+        }
+    }
+
+    fn refusal(request: &PackingRequest) -> Option<(String, String)> {
+        match validate_request(request) {
+            Err(PackError::InvalidRequest(error)) => {
+                Some((error.field().to_owned(), error.reason().to_owned()))
+            }
+            Err(other) => panic!("not a request error: {other}"),
+            Ok(()) => None,
+        }
+    }
+
+    #[test]
+    fn the_typed_units_ceiling_admits_a_million_and_refuses_one_more_before_any_expansion() {
+        let boxed = || vec![Container::new("box", cube(200))];
+        for quantities in [
+            &[999_999][..],
+            &[1_000_000],
+            &[500_000, 500_000],
+            &[400_000, 400_000, 200_000],
+        ] {
+            assert_eq!(
+                refusal(&request(quantities, boxed(), PackingConfig::default())),
+                None
+            );
+        }
+        for quantities in [
+            &[1_000_001][..],
+            &[600_000, 400_001],
+            &[400_000, 400_000, 200_001],
+        ] {
+            assert_eq!(
+                refusal(&request(quantities, boxed(), PackingConfig::default())),
+                Some(("/items".to_owned(), "above_maximum".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn the_typed_billed_weight_charges_only_max_containers_boxes() {
+        let stock = |quantity: Option<usize>| {
+            let mut container = Container::new("box", cube(1000));
+            container.quantity = quantity;
+            vec![container]
+        };
+        let config = |limit: Option<usize>| PackingConfig {
+            objective: "shipping_cost".into(),
+            dimensional_weight_divisor: Some(1),
+            dimensional_weight_length_unit: "mm".into(),
+            dimensional_weight_weight_unit: "lb".into(),
+            max_containers: limit,
+            ..PackingConfig::default()
+        };
+        for limit in [Some(1), Some(2)] {
+            assert_eq!(refusal(&request(&[3], stock(Some(3)), config(limit))), None);
+            assert_eq!(refusal(&request(&[3], stock(None), config(limit))), None);
+        }
+        for limit in [Some(3), Some(5), None] {
+            let expected = Some(("/containers".to_owned(), "above_maximum".to_owned()));
+            assert_eq!(
+                refusal(&request(&[3], stock(Some(3)), config(limit))),
+                expected
+            );
+            assert_eq!(
+                refusal(&request(&[3], stock(None), config(limit))),
+                expected
             );
         }
     }

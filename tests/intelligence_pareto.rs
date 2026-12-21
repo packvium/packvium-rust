@@ -341,14 +341,15 @@ impl Scenes {
 
 #[test]
 fn prepared_frontiers_match_independent_pairwise_comparison() {
+    // The exact range's own edges: an integral metric past them is refused (D-6).
     let values = [
         f64::NEG_INFINITY,
-        -1e100,
+        -9_007_199_254_740_991.0,
         -1.0,
         -0.0,
         0.0,
         1.0,
-        1e100,
+        9_007_199_254_740_991.0,
         f64::INFINITY,
     ];
     let mut scenes = Scenes(914);
@@ -397,4 +398,45 @@ fn prepared_frontiers_match_independent_pairwise_comparison() {
 #[test]
 fn a_candidate_reads_back_its_profile() {
     assert_eq!(candidate_in("bulky", "rust", 1.0, 0.5).profile(), "bulky");
+}
+
+///, the owner's decision of 2026-12-19: every finite metric is admitted as given. Replaces
+/// 's `a_metric_outside_the_exact_range_is_refused_by_value`, which pinned the refusal.
+#[test]
+fn every_finite_metric_is_admitted_as_given() {
+    for value in [
+        9_007_199_254_740_992.0,
+        -9_007_199_254_740_992.0,
+        1e300,
+        3_628_738_960_000_000_000.0,
+        9_007_199_254_740_991.0,
+        -9_007_199_254_740_991.0,
+        0.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let candidate =
+            CandidateResult::new("p", "e", Metrics::from([("cost".to_owned(), value)])).unwrap();
+        assert_eq!(candidate.metrics()["cost"], value);
+    }
+}
+
+/// Metrics are `f64`, so every pair compares by the exact value it holds, including past 2^53.
+#[test]
+fn values_past_the_range_are_ordered_by_exact_value() {
+    let directions = std::collections::BTreeMap::from([("cost".to_owned(), false)]);
+    let at = |value: f64| Metrics::from([("cost".to_owned(), value)]);
+    for (smaller, larger) in [
+        (9_007_199_254_740_991.0, 9_007_199_254_740_992.0),
+        (9_007_199_254_740_992.0, 9_007_199_254_740_994.0),
+        (-9_007_199_254_740_994.0, -9_007_199_254_740_992.0),
+        (3_628_738_960_000_000_000.0, 3_628_738_960_000_000_512.0),
+        (9_007_199_254_740_991.0, 3_628_738_960_000_000_000.0),
+        (1e300, f64::INFINITY),
+        (f64::NEG_INFINITY, -1e300),
+    ] {
+        assert!(dominates(&at(smaller), &at(larger), &directions).unwrap());
+        assert!(!dominates(&at(larger), &at(smaller), &directions).unwrap());
+        assert!(!dominates(&at(larger), &at(larger), &directions).unwrap());
+    }
 }
