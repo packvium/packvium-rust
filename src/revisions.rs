@@ -338,6 +338,22 @@ fn require_revision(document: &Value) -> RevisionResult<()> {
     Ok(())
 }
 
+/// A revision's events with their admitted sequences, after the reader's own checks:
+/// `invalid_revision` when the document is not a revision, then `invalid_event` for the first
+/// event whose shape no revision may carry. O(e) for e events.
+pub(crate) fn admitted_events(document: &Value) -> RevisionResult<Vec<(i64, &Value)>> {
+    require_revision(document)?;
+    let hulls = hull_item_types(document["request"].get("items"));
+    let events = document["events"].as_array().map_or(&[][..], Vec::as_slice);
+    for event in events {
+        require_shape(event, &hulls)?;
+    }
+    Ok(events
+        .iter()
+        .map(|event| (sequence_of(event), event))
+        .collect())
+}
+
 /// A revision's number, once `require_revision` has admitted it.
 fn revision_number(revision: &Value) -> i64 {
     integer(&revision["revision"]).unwrap_or_default()
@@ -721,6 +737,12 @@ fn identity(placement: &Value) -> Value {
     let mut copy = placement.clone();
     if let Some(object) = copy.as_object_mut() {
         object.remove("placement_id");
+        // A null instance or position is the default, so it is left out like an absent one.
+        for key in ["container_instance", "position"] {
+            if object.get(key).is_some_and(Value::is_null) {
+                object.remove(key);
+            }
+        }
         object
             .entry("container_instance")
             .or_insert_with(|| json!(1));
@@ -979,7 +1001,10 @@ pub(crate) fn stock_cut_boxes(
             .filter(|id| machines.contains_key(id))
             .map(str::to_owned)
         {
-            let instance = entry.get("container_instance").map_or(Some(1), integer);
+            let instance = entry
+                .get("container_instance")
+                .filter(|value| !value.is_null())
+                .map_or(Some(1), integer);
             let stock_id = format!(
                 "{machine_id}@{revision}#{}",
                 instance.map_or_else(|| "None".to_owned(), |n| n.to_string())

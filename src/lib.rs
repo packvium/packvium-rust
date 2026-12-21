@@ -26,6 +26,7 @@ mod pallet_overhang;
 mod policy;
 mod rebalance;
 mod request_errors;
+mod request_text;
 pub mod result_validation;
 pub mod revisions;
 mod sequence;

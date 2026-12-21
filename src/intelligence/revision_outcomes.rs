@@ -18,8 +18,7 @@ use thiserror::Error;
 use super::outcomes::{
     OutcomeError, OutcomeEvent, OutcomeEventSpec, OutcomeEventType, OutcomeLedger, Payload,
 };
-use crate::revisions::{FORMAT, RevisionError, RevisionErrorCode, digest};
-use crate::value_text::text;
+use crate::revisions::{RevisionError, admitted_events, digest};
 
 /// A revision that could not become ledger events, or events the ledger refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -33,25 +32,22 @@ pub enum RevisionOutcomeError {
 }
 
 /// The ledger events one revision's exceptions become, in the revision's order. The root
-/// records none. `O(n + b)` for `n` events in a revision of `b` canonical bytes.
+/// records none. The revision passes the reader's guard before any event is derived, so a
+/// document the reader refuses is refused here with its code, and each id spells the admitted
+/// integer sequence. `O(n + b)` for `n` events in a revision of `b` canonical bytes.
 pub fn revision_outcome_events(
     revision: &Value,
     decision_id: &str,
     recorded_at: i64,
 ) -> Result<Vec<OutcomeEvent>, RevisionOutcomeError> {
-    if revision.get("format").and_then(Value::as_str) != Some(FORMAT) {
-        return Err(not_a_revision(format!("not a {FORMAT} document")).into());
-    }
+    let events = admitted_events(revision)?;
     let digest = digest(revision)?;
-    let events = revision["events"]
-        .as_array()
-        .ok_or_else(|| not_a_revision("a revision's events are a list".to_owned()))?;
     events
-        .iter()
-        .map(|event| {
-            let (event_type, payload) = exception(event)?;
+        .into_iter()
+        .map(|(sequence, event)| {
+            let (event_type, payload) = exception(event);
             Ok(OutcomeEvent::new(OutcomeEventSpec {
-                event_id: format!("{decision_id}@{digest}#{}", text(&event["sequence"])),
+                event_id: format!("{decision_id}@{digest}#{sequence}"),
                 decision_id: decision_id.to_owned(),
                 event_type,
                 payload,
@@ -76,15 +72,12 @@ pub fn record_revision(
         .collect()
 }
 
-fn not_a_revision(message: String) -> RevisionError {
-    RevisionError::new(RevisionErrorCode::InvalidRevision, message)
-}
-
-/// The event type and payload one recorded exception becomes.
-fn exception(event: &Value) -> Result<(OutcomeEventType, Payload), RevisionError> {
+/// The event type and payload one recorded exception becomes. `admitted_events` has refused
+/// every type outside `EVENT_TYPES`, so what is not one of the first three is the fourth.
+fn exception(event: &Value) -> (OutcomeEventType, Payload) {
     let field = |name: &str, value: &Value| (name.to_owned(), value.clone());
     let placement = &event["placement"];
-    Ok(match event["type"].as_str() {
+    match event["type"].as_str() {
         Some("item_missing") => (
             OutcomeEventType::ItemMissing,
             Payload::from([
@@ -102,18 +95,12 @@ fn exception(event: &Value) -> Result<(OutcomeEventType, Payload), RevisionError
             OutcomeEventType::OperatorOverride,
             Payload::from([field("reason_code", &Value::from("placement_locked"))]),
         ),
-        Some("placement_verified") => (
+        _ => (
             OutcomeEventType::PlacementVerified,
             Payload::from([
                 field("item_type", &placement["item_type"]),
                 field("container_type", &placement["container_type"]),
             ]),
         ),
-        _ => {
-            return Err(not_a_revision(format!(
-                "an event of type {} is not a recorded exception",
-                text(&event["type"])
-            )));
-        }
-    })
+    }
 }

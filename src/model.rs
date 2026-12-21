@@ -138,28 +138,37 @@ impl PackingConfig {
     /// in the configured length unit over the divisor, in the configured weight unit, floored.
     /// Exact integer arithmetic, as a carrier's own calculator is reproduced by hand.
     pub(crate) fn dimensional_weight_ticks(&self, dimensions: Dimensions) -> i128 {
-        let length_ticks_per_unit = match self.dimensional_weight_length_unit.as_str() {
-            "mm" => Length::TICKS_PER_MM as i128,
-            "cm" => (Length::TICKS_PER_MM * 10) as i128,
-            "m" => (Length::TICKS_PER_MM * 1_000) as i128,
-            "in" => Length::TICKS_PER_INCH as i128,
-            "ft" => (Length::TICKS_PER_INCH * 12) as i128,
-            _ => unreachable!("configuration units are validated at admission"),
-        };
-        let weight_ticks_per_unit = match self.dimensional_weight_weight_unit.as_str() {
-            "mg" => Weight::TICKS_PER_MG as i128,
-            "g" => Weight::TICKS_PER_G as i128,
-            "kg" => Weight::TICKS_PER_KG as i128,
-            "oz" => Weight::TICKS_PER_OZ as i128,
-            "lb" => Weight::TICKS_PER_LB as i128,
-            _ => unreachable!("configuration units are validated at admission"),
-        };
+        let (length_ticks_per_unit, weight_ticks_per_unit) = dimensional_weight_units(
+            &self.dimensional_weight_length_unit,
+            &self.dimensional_weight_weight_unit,
+        );
         dimensions.volume() * weight_ticks_per_unit
             / (length_ticks_per_unit.pow(3)
                 * self
                     .dimensional_weight_divisor
                     .expect("shipping_cost divisor is validated at admission"))
     }
+}
+
+/// The ticks in one of the dimensional-weight convention's length and weight units.
+pub(crate) fn dimensional_weight_units(length_unit: &str, weight_unit: &str) -> (i128, i128) {
+    let length = match length_unit {
+        "mm" => Length::TICKS_PER_MM,
+        "cm" => Length::TICKS_PER_MM * 10,
+        "m" => Length::TICKS_PER_MM * 1_000,
+        "in" => Length::TICKS_PER_INCH,
+        "ft" => Length::TICKS_PER_INCH * 12,
+        _ => unreachable!("configuration units are validated at admission"),
+    };
+    let weight = match weight_unit {
+        "mg" => Weight::TICKS_PER_MG,
+        "g" => Weight::TICKS_PER_G,
+        "kg" => Weight::TICKS_PER_KG,
+        "oz" => Weight::TICKS_PER_OZ,
+        "lb" => Weight::TICKS_PER_LB,
+        _ => unreachable!("configuration units are validated at admission"),
+    };
+    (i128::from(length), i128::from(weight))
 }
 
 /// The one stacking-group predicate, shared by every holder of the three facts it reads.
@@ -1226,15 +1235,7 @@ impl PackedContainer {
             return summary.used_volume_ticks();
         }
         let total = self.placements.iter().map(occupied_volume).sum::<i128>();
-        let mut overlap = 0_i128;
-        for (index, placement) in self.placements.iter().enumerate() {
-            for other in self.placements.iter().skip(index + 1) {
-                if valid_nesting(placement, other) {
-                    overlap = overlap.saturating_add(nested_overlap(placement, other));
-                }
-            }
-        }
-        total.saturating_sub(overlap)
+        total.saturating_sub(nesting_overlap_volume(&self.placements))
     }
 
     /// Highest envelope `z2` across every placed item, used by the objective's
@@ -1618,6 +1619,38 @@ fn ceil_div(a: i128, b: i128) -> i128 {
 /// envelope to envelope, so under a clearance the items themselves overlap by twice the
 /// clearance less, over their own footprint rather than the envelope's. Equal to
 /// `nesting_height x base area` with no clearance. `O(1)`.
+/// The space nested neighbours share, summed: placements grouped by item and footprint, and
+/// each checked only against its next one up, since a valid nest only ever joins two adjacent
+/// layers of one footprint. O(n log n) where every pair would be O(n^2), which a container of
+/// a hundred thousand placements never finished; the reference's `_nesting_overlap_volume`.
+fn nesting_overlap_volume(placements: &[Placement]) -> i128 {
+    let mut groups: BTreeMap<(&str, i64, i64, i64, i64), Vec<&Placement>> = BTreeMap::new();
+    for placement in placements {
+        if placement.instance.item.nesting_height.is_none() {
+            continue;
+        }
+        let envelope = placement.envelope_box();
+        let key = (
+            placement.instance.item.id.as_str(),
+            envelope.origin.x,
+            envelope.origin.y,
+            envelope.x2(),
+            envelope.y2(),
+        );
+        groups.entry(key).or_default().push(placement);
+    }
+    let mut overlap = 0_i128;
+    for mut group in groups.into_values() {
+        group.sort_by_key(|placement| placement.envelope_box().origin.z);
+        for pair in group.windows(2) {
+            if valid_nesting(pair[0], pair[1]) {
+                overlap = overlap.saturating_add(nested_overlap(pair[0], pair[1]));
+            }
+        }
+    }
+    overlap
+}
+
 pub fn nested_overlap(lower: &Placement, upper: &Placement) -> i128 {
     let (a, b) = (lower.box_(), upper.box_());
     let height = i128::from(a.z2().min(b.z2()) - a.origin.z.max(b.origin.z));

@@ -891,13 +891,43 @@ fn a_negative_seed_is_its_python_residue_and_never_the_default() {
     assert_eq!(without_seed_echo(negative), without_seed_echo(residue));
 }
 
-/// A seed past `i64::MAX` is a JSON integer every engine reads, and only its residue
-/// modulo 2^31 steers the shuffle: `(2^64 - 1) % 2^31 == 2^31 - 1`.
+/// (D-5): `7.0` is the seed 7, echo included, where it used to fall back to 42.
 #[test]
-fn a_seed_past_i64_is_its_residue_and_never_the_default() {
-    let vast = seeded_mixed_load(json!(u64::MAX));
-    let residue = seeded_mixed_load(json!(2_147_483_647_i64));
-    assert_eq!(without_seed_echo(vast), without_seed_echo(residue));
+fn an_integral_float_seed_is_the_integer_it_equals() {
+    let float = seeded_mixed_load(json!(7.0));
+    assert_eq!(float["algorithm"]["seed"], 7);
+    assert_eq!(
+        without_wall_clock(float),
+        without_wall_clock(seeded_mixed_load(json!(7)))
+    );
+}
+
+/// (D-5): a seed is an exact integer within plus or minus 2^53 - 1, like every other
+/// configuration integer; one past it is refused at admission, where it used to be reduced.
+#[test]
+fn a_seed_past_the_exact_range_is_refused() {
+    for (seed, reason) in [
+        (json!(u64::MAX), "above_maximum"),
+        (json!(9_007_199_254_740_992_i64), "above_maximum"),
+        (json!(-9_007_199_254_740_992_i64), "below_minimum"),
+        (json!(7.5), "wrong_type"),
+    ] {
+        let refused = pack_json(
+            &json!({
+                "configuration": {"seed": seed},
+                "items": [{"id": "a", "dimensions": {"length": "10", "width": "10", "height": "10"}}],
+                "containers": [{"id": "c", "inner_dimensions": {"length": "20", "width": "20", "height": "20"}}]
+            })
+            .to_string(),
+        );
+        let Err(packvium_core::PackError::InvalidRequest(error)) = refused else {
+            panic!("seed {seed} must be refused, got {refused:?}");
+        };
+        assert_eq!(
+            (error.reason(), error.field()),
+            (reason, "/configuration/seed")
+        );
+    }
 }
 
 /// (audit S10): with a clearance the axle-balanced origin is an envelope origin.

@@ -4,6 +4,25 @@ What changed in `packvium` on crates.io, release by release. The format follows
 [Keep a Changelog](https://keepachangelog.com/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0]
+
+Numeric guards, exact number reading, and cheaper `lowest_cost` answers.
+
+### Changed
+
+- **Refused before any solve:** a seed outside plus or minus 2^53 − 1, more than 1,000,000
+  units in all, and a billing objective whose boxes could bill past 2^63 − 1 ticks.
+- **`lowest_cost` keeps the cheaper of two greedy plans,** so two cheap boxes can replace one
+  dear one.
+- **The result validator reports `policy_rule_broken`** for a result that breaks the request's
+  policy.
+
+### Fixed
+
+- A number written with a fraction, such as `9007199254740991.0`, is read exactly
+  (`serde_json` `float_roundtrip`); a huge `quantity` is refused instead of aborting the process;
+  integer literals of any length are refused by sign.
+
 ## [1.13.0]
 
 Fixes for compressible blocks, `single` ground contact and scorers, and stricter commerce input.

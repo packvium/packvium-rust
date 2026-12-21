@@ -64,6 +64,26 @@ pub(crate) fn to_canonical_string(value: &Value) -> CanonicalResult<String> {
     Ok(out)
 }
 
+/// Whether a number is integral and past plus or minus 2^53 - 1, judged by value as
+/// [`json_integer`] judges it (D-6). An infinity or NaN is not integral.
+pub(crate) fn float_beyond_exact_range(number: f64) -> bool {
+    number.is_finite() && number.fract() == 0.0 && number.abs() > MAX_EXACT_MAGNITUDE as f64
+}
+
+/// [`float_beyond_exact_range`] for a JSON value; anything that is not a number answers false.
+pub(crate) fn beyond_exact_range(value: &Value) -> bool {
+    let Value::Number(number) = value else {
+        return false;
+    };
+    if let Some(integer) = number.as_i64() {
+        return integer.unsigned_abs() > MAX_EXACT_MAGNITUDE;
+    }
+    if number.is_u64() {
+        return true;
+    }
+    number.as_f64().is_some_and(float_beyond_exact_range)
+}
+
 /// The integer a JSON value is, judged by value as every engine can judge it.
 ///
 /// `1.0` is `1`, because JavaScript cannot tell them apart once the text is parsed; `true`,

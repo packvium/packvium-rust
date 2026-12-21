@@ -43,7 +43,7 @@ const LENGTH_UNITS: [&str; 5] = ["mm", "cm", "m", "in", "ft"];
 const WEIGHT_UNITS: [&str; 5] = ["mg", "g", "kg", "oz", "lb"];
 const GROUND_CONTACT_RULES: [&str; 4] = ["free", "covered", "single", "multiple"];
 const SHAPE_TYPES: [&str; 3] = ["rigid_cuboid", "convex_hull", "compressible"];
-const CONFIGURATION_INTEGERS: [(&str, i64); 10] = [
+const CONFIGURATION_INTEGERS: [(&str, i64); 11] = [
     ("time_limit_ms", 1),
     ("alternatives", 1),
     ("max_containers", 1),
@@ -54,6 +54,8 @@ const CONFIGURATION_INTEGERS: [(&str, i64); 10] = [
     ("container_plan_beam_width", 1),
     ("container_plan_node_limit", 1),
     ("dimensional_weight_divisor", 1),
+    // D-5: a seed is any exact integer, so its floor is the range's own.
+    ("seed", -(MAX_EXACT_MAGNITUDE as i64)),
 ];
 const EFFORT_LIMITS: [&str; 4] = [
     "max_candidates_evaluated",
@@ -93,7 +95,11 @@ const MAX_VOLUME_TICKS3: i128 = 10_i128.pow(30);
 /// A weight, and every item's weight times its quantity plus the heaviest tare, fit an `i64`,
 /// which is how the search adds a container's payload (R19-01).
 const MAX_WEIGHT_TICKS: u64 = i64::MAX as u64;
+/// Every engine solves one instance per unit and lists each unpacked one, so the request's units
+/// in all are capped where every engine can still answer (owner decision, 2026-12-16).
+pub(crate) const MAX_ITEM_UNITS: i128 = 1_000_000;
 /// The item fields the request schema types `boolean`, in schema order.
+const ITEM_TAG_LISTS: [&str; 3] = ["tags", "incompatible_tags", "eligible_container_tags"];
 const ITEM_BOOLEANS: [&str; 3] = ["keep_upright", "stackable", "must_be_on_floor"];
 const AXES: [&str; 3] = ["x", "y", "z"];
 
@@ -124,7 +130,206 @@ pub(crate) fn check_request(data: &Value) -> Checked<&str> {
     require_unique_ids(containers, "containers")?;
     total_weight(items, containers)?;
     total_money(items, containers, unit)?;
+    total_item_units(items.iter().map(|item| {
+        present(item.get("quantity"))
+            .and_then(json_integer)
+            .map_or(1, i128::from)
+    }))?;
+    total_billed(request.get("configuration"), items, containers, unit)?;
     Ok(unit)
+}
+
+/// The objectives whose score bills a container at its dimensional weight.
+pub(crate) const BILLING_OBJECTIVES: [&str; 2] = ["shipping_cost", "lowest_landed_cost"];
+
+/// The largest box a carrier can measure for one container, in ticks: per axis the larger of
+/// its declared outer size and its inner size, a pallet's footprint widened by twice its
+/// overhang limit. Shared with the typed request path. O(1).
+pub(crate) fn billable_box(
+    inner: [i128; 3],
+    outer: Option<[i128; 3]>,
+    overhang: [i128; 2],
+) -> [u128; 3] {
+    let frame = [
+        inner[0] + 2 * overhang[0],
+        inner[1] + 2 * overhang[1],
+        inner[2],
+    ];
+    let side = |axis: usize| {
+        outer
+            .map_or(frame[axis], |outer| outer[axis].max(frame[axis]))
+            .max(0) as u128
+    };
+    [side(0), side(1), side(2)]
+}
+
+/// `floor(L * W * H * per_weight / (per_length^3 * divisor))`, held at `MAX_WEIGHT_TICKS + 1`
+/// once it is larger: the admission rule needs no more, and the exact quotient of an admitted
+/// box can pass any native integer. O(1): 64 halvings over 256-bit products.
+pub(crate) fn capped_dimensional_weight(
+    box_: [u128; 3],
+    divisor: i128,
+    length_unit: &str,
+    weight_unit: &str,
+) -> i128 {
+    let (per_length, per_weight) = crate::model::dimensional_weight_units(length_unit, weight_unit);
+    let denominator = (per_length as u128).pow(3) * divisor.max(1) as u128;
+    let numerator = wide_product(box_[0] * box_[1], box_[2] * per_weight as u128);
+    let cap = u128::from(MAX_WEIGHT_TICKS) + 1;
+    if wide_product(cap, denominator) <= numerator {
+        return cap as i128;
+    }
+    // The quotient is below `cap`, so the largest `q` with `q * denominator <= numerator`.
+    let (mut low, mut high) = (0_u128, cap);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if wide_product(middle, denominator) <= numerator {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low as i128
+}
+
+/// The exact 256-bit product of two `u128`s, as `(high, low)` halves, which order as the product.
+fn wide_product(left: u128, right: u128) -> (u128, u128) {
+    const HALF: u32 = 64;
+    const MASK: u128 = u64::MAX as u128;
+    let (left_high, left_low) = (left >> HALF, left & MASK);
+    let (right_high, right_low) = (right >> HALF, right & MASK);
+    let low_low = left_low * right_low;
+    let high_low = left_high * right_low;
+    let low_high = left_low * right_high;
+    let cross = (low_low >> HALF) + (high_low & MASK) + (low_high & MASK);
+    let low = (low_low & MASK) | (cross << HALF);
+    let high = left_high * right_high + (high_low >> HALF) + (low_high >> HALF) + (cross >> HALF);
+    (high, low)
+}
+
+/// The most weight a billing score can sum, against `MAX_WEIGHT_TICKS`. Each container is
+/// `(quantity, its billable box's dimensional weight plus its tare)`; an opened container bills
+/// at most that or its tare plus what it carries, so every item's weight is added once. At most
+/// `item_count` containers open, and at most `max_containers` when the request sets one
+///, the dearest types first, up to their quantity. Shared with the typed request
+/// path. `O(c log c)` for `c` containers, `O(1)` extra space for the cap.
+pub(crate) fn total_billed_weight(
+    item_count: i128,
+    item_weight: i128,
+    containers: &[(Option<i128>, i128)],
+    max_containers: Option<i128>,
+) -> Checked {
+    let mut ordered = containers.to_vec();
+    ordered.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let mut remaining = max_containers.map_or(item_count, |cap| item_count.min(cap));
+    let mut total = item_weight;
+    for (quantity, billed) in &ordered {
+        if remaining <= 0 {
+            break;
+        }
+        let opened = quantity.map_or(remaining, |quantity| quantity.min(remaining));
+        total = total.saturating_add(opened.saturating_mul(*billed));
+        remaining -= opened;
+    }
+    if total > i128::from(MAX_WEIGHT_TICKS) {
+        return Err(RequestError::new(
+            "above_maximum",
+            "/containers",
+            format!(
+                "must bill at most {MAX_WEIGHT_TICKS} weight ticks in all across the containers the items can open"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn total_billed(
+    configuration: Option<&Value>,
+    items: &[Value],
+    containers: &[Value],
+    unit: &str,
+) -> Checked {
+    let Some(configuration) = present(configuration) else {
+        return Ok(());
+    };
+    let text = |name: &str, default: &'static str| {
+        present(configuration.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let divisor = present(configuration.get("dimensional_weight_divisor")).and_then(json_integer);
+    let Some(divisor) = divisor else {
+        return Ok(());
+    };
+    if !BILLING_OBJECTIVES.contains(&text("objective", "default").as_str()) {
+        return Ok(());
+    }
+    let (length_unit, weight_unit) = (
+        text("dimensional_weight_length_unit", "in"),
+        text("dimensional_weight_weight_unit", "lb"),
+    );
+    let weight = |holder: &Value, name: &str| {
+        present(holder.get(name))
+            .and_then(|value| measure_ticks(value, "g", MeasureKind::Weight).ok())
+            .unwrap_or(0)
+    };
+    let length = |value: Option<&Value>| {
+        value
+            .and_then(|value| measure_ticks(value, unit, MeasureKind::Length).ok())
+            .unwrap_or(0)
+    };
+    let (mut item_count, mut item_weight) = (0_i128, 0_i128);
+    for item in items {
+        let quantity = present(item.get("quantity"))
+            .and_then(json_integer)
+            .map_or(1, i128::from);
+        item_count += quantity;
+        item_weight = item_weight.saturating_add(weight(item, "weight").saturating_mul(quantity));
+    }
+    let stock: Vec<(Option<i128>, i128)> = containers
+        .iter()
+        .map(|container| {
+            let Some(map) = container.as_object() else {
+                return (None, 0);
+            };
+            let outer = present(map.get("outer_dimensions"))
+                .map(|sides| SIDES.map(|side| length(sides.get(side))));
+            let overhang = present(map.get("pallet_overhang_limit")).map_or([0, 0], |limit| {
+                [length(limit.get("length")), length(limit.get("width"))]
+            });
+            let box_ = billable_box(inner_ticks(map, unit), outer, overhang);
+            let quantity = present(map.get("quantity"))
+                .and_then(json_integer)
+                .map(i128::from);
+            let billed =
+                capped_dimensional_weight(box_, i128::from(divisor), &length_unit, &weight_unit)
+                    + weight(container, "tare_weight");
+            (quantity, billed)
+        })
+        .collect();
+    let cap = present(configuration.get("max_containers"))
+        .and_then(json_integer)
+        .map(i128::from);
+    total_billed_weight(item_count, item_weight, &stock, cap)
+}
+
+/// The items' quantities in all against `MAX_ITEM_UNITS`, checked before any solver makes one
+/// instance per unit. Stops at the first quantity that passes it. Shared with the typed request
+/// path. O(items).
+pub(crate) fn total_item_units(quantities: impl IntoIterator<Item = i128>) -> Checked {
+    let mut total = 0_i128;
+    for quantity in quantities {
+        total = total.saturating_add(quantity);
+        if total > MAX_ITEM_UNITS {
+            return Err(RequestError::new(
+                "above_maximum",
+                "/items",
+                format!("must hold at most {MAX_ITEM_UNITS} units in all"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every item's weight times its quantity, plus the heaviest tare, against `MAX_WEIGHT_TICKS`:
@@ -409,6 +614,9 @@ fn check_item(raw: &Value, at: &str, unit: &str) -> Checked {
         one_of(value, field, &SHAPE_TYPES)
     })?;
     optional(item, "hull_vertices", at, hull_vertex_count)?;
+    for name in ITEM_TAG_LISTS {
+        optional(item, name, at, tag_list)?;
+    }
     for name in ITEM_BOOLEANS {
         optional(item, name, at, boolean)?;
     }
@@ -514,6 +722,7 @@ fn check_container(raw: &Value, at: &str, unit: &str, currency: Option<&str>) ->
     })?;
     optional(container, "access_directions", at, access_directions)?;
     optional(container, "tag_limits", at, tag_limits)?;
+    optional(container, "tags", at, tag_list)?;
     optional(container, "rate_table", at, |value, field| {
         rate_table(value, field, currency)
     })?;
@@ -1145,6 +1354,19 @@ fn one_of(value: &Value, field: &str, allowed: &[&str]) -> Checked {
     ))
 }
 
+/// A list of tags, each a string; an empty tag is a tag like any other. O(len(raw)).
+fn tag_list(raw: &Value, at: &str) -> Checked {
+    for (index, tag) in list(raw, at)?.iter().enumerate() {
+        if !tag.is_string() {
+            return Err(wrong_type(
+                &join(at, &index.to_string()),
+                "must be a string",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn each_one_of(raw: &Value, at: &str, allowed: &[&str]) -> Checked {
     for (index, value) in list(raw, at)?.iter().enumerate() {
         one_of(value, &join(at, &index.to_string()), allowed)?;
@@ -1382,4 +1604,187 @@ fn unknown_unit(field: &str, stated: &Value) -> RequestError {
         field,
         format!("has an unknown unit {}", json_spelling(stated)),
     )
+}
+
+#[cfg(test)]
+mod billed_weight_tests {
+    use super::*;
+    use crate::units::Length;
+
+    #[test]
+    fn the_wide_product_is_exact_past_128_bits() {
+        assert_eq!(wide_product(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+        assert_eq!(wide_product(1 << 64, 1 << 64), (1, 0));
+        assert_eq!(wide_product(3, 5), (0, 15));
+    }
+
+    #[test]
+    fn a_dimensional_weight_is_exact_when_its_product_passes_any_native_integer() {
+        let side = 1_u128 << 53;
+        // floor(2^159 * 8000 / (4876800^3 * (2^53 - 1))), computed with arbitrary-precision integers.
+        let ticks = capped_dimensional_weight([side, side, side], (1 << 53) - 1, "ft", "mg");
+        assert_eq!(ticks, 5_595_832_308_294_361);
+    }
+
+    #[test]
+    fn a_dimensional_weight_past_the_ceiling_is_held_just_above_it() {
+        let side = 1000 * Length::TICKS_PER_MM as u128;
+        assert_eq!(
+            capped_dimensional_weight([side, side, side], 1, "mm", "lb"),
+            3_628_738_960_000_000_000
+        );
+        let twice = 2 * side;
+        assert_eq!(
+            capped_dimensional_weight([twice, twice, twice], 1, "mm", "lb"),
+            i128::from(MAX_WEIGHT_TICKS) + 1
+        );
+    }
+}
+
+/// and at admission alone: nothing here packs, so a million units are only ever
+/// a number in a quantity field.
+#[cfg(test)]
+mod admission_ceiling_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn units(quantities: &[u64]) -> Value {
+        let items: Vec<Value> = quantities
+            .iter()
+            .enumerate()
+            .map(|(index, quantity)| {
+                json!({"id": format!("cube-{index}"), "quantity": quantity, "weight": "1000",
+                       "dimensions": {"length": "100", "width": "100", "height": "100"}})
+            })
+            .collect();
+        json!({"items": items,
+               "containers": [{"id": "box", "inner_dimensions": {"length": "200", "width": "200", "height": "200"}}],
+               "configuration": {"solver_profile": "fast"}})
+    }
+
+    fn split(total: u64, lines: u64) -> Vec<u64> {
+        (0..lines)
+            .map(|line| total / lines + u64::from(line < total % lines))
+            .collect()
+    }
+
+    #[test]
+    fn a_total_at_or_below_the_units_ceiling_is_admitted_as_one_line_or_many() {
+        for total in [999_999, 1_000_000] {
+            for lines in [1, 2, 3] {
+                assert!(check_request(&units(&split(total, lines))).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_total_one_past_the_units_ceiling_is_refused_at_items() {
+        for lines in [1, 2, 3] {
+            let error = check_request(&units(&split(1_000_001, lines))).unwrap_err();
+            assert_eq!(
+                (error.reason(), error.field(), error.to_string()),
+                (
+                    "above_maximum",
+                    "/items",
+                    "invalid_request: /items: must hold at most 1000000 units in all".to_owned()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_units_scan_stops_at_the_row_that_passes_the_ceiling() {
+        let mut seen = Vec::new();
+        let rows = [600_000_i128, 400_001, 1, 1]
+            .into_iter()
+            .inspect(|row| seen.push(*row));
+        assert!(total_item_units(rows).is_err());
+        assert_eq!(seen, [600_000, 400_001]);
+    }
+
+    fn billed(boxes: &[(u64, Option<u64>)], objective: &str, limit: Option<u64>) -> Value {
+        let side = |size: u64| json!({"length": size.to_string(), "width": size.to_string(), "height": size.to_string()});
+        let containers: Vec<Value> = boxes
+            .iter()
+            .enumerate()
+            .map(|(index, (size, stock))| {
+                let mut entry = json!({"id": format!("box-{index}"), "inner_dimensions": side(*size)});
+                if let Some(stock) = stock {
+                    entry["quantity"] = json!(stock);
+                }
+                if objective == "lowest_landed_cost" {
+                    entry["rate_table"] = json!({"weight_brackets_g": [1000, 500_000_000_000_u64], "prices_minor": [500, 900]});
+                }
+                entry
+            })
+            .collect();
+        json!({"items": [{"id": "cube", "quantity": 3, "weight": "1000", "dimensions": side(100)}],
+               "containers": containers,
+               "configuration": {"solver_profile": "fast", "objective": objective, "dimensional_weight_divisor": 1,
+                                 "dimensional_weight_length_unit": "mm", "dimensional_weight_weight_unit": "lb",
+                                 "max_containers": limit}})
+    }
+
+    fn is_billed_refusal(request: &Value) -> bool {
+        check_request(request)
+            .is_err_and(|error| error.field() == "/containers" && error.reason() == "above_maximum")
+    }
+
+    #[test]
+    fn a_limit_below_the_boxes_the_stock_could_open_charges_only_that_many() {
+        for objective in ["shipping_cost", "lowest_landed_cost"] {
+            for limit in [1, 2] {
+                assert!(check_request(&billed(&[(1000, Some(3))], objective, Some(limit))).is_ok());
+            }
+            for limit in [Some(3), Some(5), None] {
+                assert!(is_billed_refusal(&billed(
+                    &[(1000, Some(3))],
+                    objective,
+                    limit
+                )));
+            }
+        }
+        assert!(check_request(&billed(&[(1000, None)], "shipping_cost", Some(1))).is_ok());
+        assert!(is_billed_refusal(&billed(
+            &[(1000, None)],
+            "shipping_cost",
+            Some(3)
+        )));
+        assert!(is_billed_refusal(&billed(
+            &[(1000, None)],
+            "shipping_cost",
+            None
+        )));
+    }
+
+    #[test]
+    fn the_dearest_types_are_charged_first_whatever_the_catalogue_order() {
+        for order in [
+            [(1300, Some(1)), (1000, Some(3))],
+            [(1000, Some(3)), (1300, Some(1))],
+        ] {
+            assert!(check_request(&billed(&order, "shipping_cost", Some(1))).is_ok());
+            assert!(is_billed_refusal(&billed(&order, "shipping_cost", Some(2))));
+        }
+        assert!(is_billed_refusal(&billed(
+            &[(1000, Some(3)), (2000, Some(1))],
+            "shipping_cost",
+            Some(1)
+        )));
+        assert!(is_billed_refusal(&billed(
+            &[(2000, Some(3))],
+            "shipping_cost",
+            Some(1)
+        )));
+    }
+
+    #[test]
+    fn the_total_stops_exactly_at_the_ceiling() {
+        let ceiling = i128::from(MAX_WEIGHT_TICKS);
+        assert!(total_billed_weight(3, 0, &[(None, ceiling)], Some(1)).is_ok());
+        assert!(total_billed_weight(3, 0, &[(Some(3), ceiling / 2)], Some(2)).is_ok());
+        assert!(total_billed_weight(3, 1, &[(None, ceiling)], Some(1)).is_err());
+        assert!(total_billed_weight(3, 0, &[(Some(3), ceiling / 2 + 1)], Some(2)).is_err());
+        assert!(total_billed_weight(3, 0, &[(Some(3), ceiling / 2 + 1)], None).is_err());
+    }
 }

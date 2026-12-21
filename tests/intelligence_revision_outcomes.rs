@@ -138,7 +138,7 @@ fn a_substituted_container_is_the_carton_that_actually_shipped() {
     let revisions = chain();
     let mut revision = revisions[1].clone();
     revision["events"] = json!([{"sequence": 4, "type": "container_substituted",
-                                 "replacement": {"id": "crate-xl"}}]);
+                                 "container_type": "box", "replacement": {"id": "crate-xl"}}]);
     let events = revision_outcome_events(&revision, "order-1", 500).unwrap();
     assert_eq!(events[0].event_type(), OutcomeEventType::ActualCarton);
     assert_eq!(events[0].payload()["carton_id"], "crate-xl");
@@ -167,15 +167,19 @@ fn a_document_that_is_not_a_revision_is_refused() {
 #[test]
 fn a_revision_whose_events_are_not_exceptions_is_refused() {
     let revisions = chain();
-    for events in [
-        json!("none"),
-        json!([{"sequence": 1, "type": "teleported"}]),
+    // The revision reader's own admission refuses both before any event is derived.
+    for (events, code) in [
+        (json!("none"), "invalid_revision: "),
+        (
+            json!([{"sequence": 1, "type": "teleported"}]),
+            "invalid_event: ",
+        ),
     ] {
         let mut revision = revisions[1].clone();
         revision["events"] = events;
         let refused = revision_outcome_events(&revision, "order-1", 500).unwrap_err();
         assert!(matches!(refused, RevisionOutcomeError::Revision(_)));
-        assert!(refused.to_string().starts_with("invalid_revision: "));
+        assert!(refused.to_string().starts_with(code));
     }
 }
 

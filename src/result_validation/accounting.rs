@@ -1,7 +1,5 @@
 //! The summary, the item accounting, and the proof behind every unpacked reason.
 
-use std::cmp::Ordering;
-
 use super::Issue;
 use super::container::girth_breach;
 use super::geometry::BOX_ROTATIONS;
@@ -42,81 +40,6 @@ pub(crate) fn check_structure(result: &Json, issues: &mut Vec<Issue>) -> Res<()>
         ));
     }
     Ok(())
-}
-
-/// Participating `require_container_tag` rules, resolved from the request alone -- a second
-/// implementation of docs/POLICY-RULES.md, so a resolution bug shared with an engine cannot
-/// hide behind agreement with it.
-pub(crate) fn container_tag_rules(request: &Json) -> Res<Vec<Json>> {
-    let policy = request.get_null("policy")?;
-    if !policy.is_dict() {
-        return Ok(Vec::new());
-    }
-    let declared = policy.get_null("rules")?;
-    let Json::List(declared) = declared else {
-        return Ok(Vec::new());
-    };
-    if declared.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(as_of) = policy.get_null("as_of")?.py_int_instance() else {
-        return Ok(Vec::new());
-    };
-    let empty = Json::Dict(Vec::new());
-    let shipment = policy.get_null("shipment")?;
-    let shipment = if shipment.truthy() { shipment } else { &empty };
-    let zero = Json::Int(0);
-    let mut latest: Ordered<Json> = Ordered::default();
-    for rule in declared {
-        if !rule.is_dict() || !rule.has("require_container_tag") {
-            continue;
-        }
-        let applies_to = rule.get_null("applies_to")?;
-        let applies_to = if applies_to.truthy() {
-            applies_to
-        } else {
-            &empty
-        };
-        let pairs = applies_to.as_dict().ok_or_else(|| {
-            super::MalformedResult::shape("applies_to must be an object".to_owned())
-        })?;
-        let mut applies = true;
-        for (fact, value) in pairs {
-            if !shipment.get_null(fact)?.py_eq(value) {
-                applies = false;
-                break;
-            }
-        }
-        if !applies {
-            continue;
-        }
-        if rule
-            .get_or("effective_at", &zero)?
-            .py_cmp(&Json::Int(as_of))?
-            == Ordering::Greater
-        {
-            continue;
-        }
-        let id = rule.get_null("id")?;
-        let newer = match latest.get(id)? {
-            None => true,
-            Some(current) => {
-                let mine = Json::List(vec![
-                    rule.get_or("effective_at", &zero)?.clone(),
-                    rule.get_or("version", &zero)?.clone(),
-                ]);
-                let theirs = Json::List(vec![
-                    current.get_or("effective_at", &zero)?.clone(),
-                    current.get_or("version", &zero)?.clone(),
-                ]);
-                mine.py_cmp(&theirs)? == Ordering::Greater
-            }
-        };
-        if newer {
-            latest.insert(id, rule.clone())?;
-        }
-    }
-    Ok(latest.values().cloned().collect())
 }
 
 pub(crate) struct Context<'a> {

@@ -535,10 +535,10 @@ fn rate_brackets(table: &Json) -> Res<Vec<(i128, Option<i128>)>> {
     }
     let zero = Json::Int(0);
     let minimum = table
-        .get_or("minimum_charge_minor", &zero)?
+        .field("minimum_charge_minor", &zero)?
         .py_int("minimum_charge_minor")?;
     let permille = table
-        .get_or("fuel_surcharge_permille", &zero)?
+        .field("fuel_surcharge_permille", &zero)?
         .py_int("fuel_surcharge_permille")?;
     let brackets = table.at("weight_brackets_g")?.list("weight_brackets_g")?;
     let prices = table.at("prices_minor")?.list("prices_minor")?;
@@ -645,8 +645,8 @@ fn stated(
 ) -> Res<(Option<Vec<i128>>, String)> {
     let empty = Json::Dict(Vec::new());
     let default = Json::str_of("default");
-    let configuration = request.get_or("configuration", &empty)?;
-    let name = configuration.get_or("objective", &default)?;
+    let configuration = request.field("configuration", &empty)?;
+    let name = configuration.field("objective", &default)?;
     let Some((objective, order)) = order_of(name) else {
         return Ok((None, format!("objective {} has no bound", py_repr(name))));
     };
