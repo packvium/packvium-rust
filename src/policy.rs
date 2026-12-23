@@ -34,7 +34,7 @@ pub struct ShipmentContext {
 
 impl ShipmentContext {
     fn parse(raw: Option<&Value>, where_: &str) -> PackResult<Self> {
-        let Some(raw) = raw else {
+        let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
             return Ok(Self::default());
         };
         let object = raw
@@ -234,7 +234,7 @@ pub struct PolicyRuleSet {
 
 impl PolicyRuleSet {
     pub fn parse(raw: Option<&Value>) -> PackResult<Self> {
-        let Some(raw) = raw else {
+        let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
             return Ok(Self::default());
         };
         let object = raw

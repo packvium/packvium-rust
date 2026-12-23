@@ -68,7 +68,6 @@ pub fn export_json(artifact_json: &str) -> Result<String, ArtifactError> {
 pub fn export_csv(artifact_json: &str) -> Result<String, ArtifactError> {
     let document = require(artifact_json)?;
     let work_order = key(&document, "work_order")?;
-    let length_unit = key(work_order, "length_unit")?;
     let mut out = String::new();
     let mut header = CsvRow::new(&mut out);
     for column in CSV_COLUMNS {
@@ -98,7 +97,7 @@ pub fn export_csv(artifact_json: &str) -> Result<String, ArtifactError> {
             for axis in ["length", "width", "height"] {
                 row.value(key(dimensions, axis)?)?;
             }
-            row.value(length_unit)?;
+            row.value(key(work_order, "length_unit")?)?;
             row.skip(2);
             row.end();
         }
@@ -218,10 +217,8 @@ fn fact_rows(
 }
 
 fn catalog_text(catalog: &Value) -> ExportResult<String> {
-    let Some(object) = catalog.as_object() else {
-        return malformed("catalog_versions_used[]");
-    };
-    let spelled = |name: &str| escape(object.get(name).unwrap_or(&Value::Null));
+    // An entry that is not an object names neither.
+    let spelled = |name: &str| escape(catalog.get(name).unwrap_or(&Value::Null));
     Ok(format!(
         "{} v{}",
         spelled("catalog_id")?,
@@ -510,21 +507,21 @@ fn require(artifact_json: &str) -> ExportResult<Value> {
 fn key<'a>(value: &'a Value, name: &str) -> ExportResult<&'a Value> {
     match value.as_object().and_then(|object| object.get(name)) {
         Some(found) => Ok(found),
-        None => malformed(name),
+        None => malformed(format!("no {name} where the format requires one")),
     }
 }
 
 fn items(value: &Value) -> ExportResult<&[Value]> {
     match value {
         Value::Array(elements) => Ok(elements),
-        _ => malformed("a list"),
+        _ => malformed("an object where the format requires a list".to_owned()),
     }
 }
 
-fn malformed<T>(what: &str) -> ExportResult<T> {
+fn malformed<T>(found: String) -> ExportResult<T> {
     Err(ArtifactError::new(
         ArtifactErrorCode::UnknownFormat,
-        format!("the document names {FORMAT} but has no well-formed {what}"),
+        format!("the document has {found}"),
     ))
 }
 
@@ -576,6 +573,17 @@ mod tests {
         for export in [export_csv, export_work_order_html] {
             assert_eq!(export(&truncated).unwrap_err().code(), "unknown_format");
         }
+        assert_eq!(
+            export_csv(&truncated).unwrap_err().to_string(),
+            "unknown_format: the document has no work_order where the format requires one"
+        );
+        let listless = format!(
+            r#"{{"format":"{FORMAT}","work_order":{{"containers":{{}},"length_unit":"mm"}}}}"#
+        );
+        assert_eq!(
+            export_csv(&listless).unwrap_err().to_string(),
+            "unknown_format: the document has an object where the format requires a list"
+        );
     }
 
     #[test]
@@ -772,12 +780,20 @@ mod tests {
     }
 
     #[test]
+    fn a_csv_with_no_step_row_reads_no_length_unit() {
+        let artifact = format!(
+            r#"{{"format":"{FORMAT}","work_order":{{"containers":[]}},"plan":{{"unplaced":[]}}}}"#
+        );
+        assert_eq!(export_csv(&artifact).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn a_hand_edited_artifact_is_refused_where_it_is_no_longer_v1() {
         let catalog = edited(|artifact| {
             artifact["provenance"]["catalog_versions_used"] = json!(["cartons"]);
         });
-        let error = export_work_order_html(&catalog).unwrap_err();
-        assert_eq!(error.code(), "unknown_format");
+        let html = export_work_order_html(&catalog).unwrap();
+        assert!(html.contains("<td>Catalogs</td><td> v</td>"), "{html}");
 
         let containers = edited(|artifact| artifact["work_order"]["containers"] = json!({}));
         assert_eq!(

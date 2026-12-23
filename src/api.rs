@@ -48,7 +48,7 @@ pub fn pack_json_with(input: &str, options: ExecutionOptions) -> PackResult<Stri
     let value = &read.value;
     let mut request = request_from_json(value)?;
     request.config.parallel = options.parallel;
-    let policy = PolicyRuleSet::parse(value.get("policy"))?;
+    let policy = PolicyRuleSet::parse(value.get("policy")).map_err(as_stated_refusal)?;
     read.refuse_infinity()?;
     let result = pack_request_with_policy(&request, &policy)?;
     Ok(result.to_json_string(
@@ -466,10 +466,18 @@ pub fn pack_request_with_policy(
     } else {
         IndependentValidator.validate(request, &result)
     };
-    if !report.valid {
+    // A group split by a fixed member is the caller's own layout: the portfolio already
+    // states it on an `invalid_result` answer rather than refusing the request.
+    let refusals = report
+        .issues
+        .iter()
+        .filter(|issue| {
+            issue.code != "group_partial" || result.status != PackingStatus::InvalidResult
+        })
+        .collect::<Vec<_>>();
+    if !refusals.is_empty() {
         return Err(PackError::InvalidSolution(
-            report
-                .issues
+            refusals
                 .iter()
                 .map(|issue| format!("{}:{}", issue.code, issue.message))
                 .collect::<Vec<_>>()
@@ -692,7 +700,8 @@ fn cite_limit_rejections(result: &mut PackingResult, request: &PackingRequest) {
     }
 }
 
-/// An item no finer diagnosis explains is reported as `no_feasible_placement`, the
+/// An item no finer diagnosis explains is reported as `no_feasible_placement`, or
+/// `group_cannot_fit_together` for a group member, the
 /// reference's name for it, whichever search gave up -- the owner's decision of 2026-11-21,
 /// replacing the per-engine names allowed. The solvers keep `search_exhausted` and
 /// `exact_search_incomplete` internally, where the exact search reads its own verdicts and the
@@ -706,7 +715,12 @@ fn name_observed_fallbacks(result: &mut PackingResult) {
         ) {
             let instance = unpacked.instance.clone();
             let details = std::mem::take(&mut unpacked.details);
-            *unpacked = UnpackedItem::new(instance, "no_feasible_placement".into(), details);
+            let reason = if instance.item.group.is_some() {
+                "group_cannot_fit_together"
+            } else {
+                "no_feasible_placement"
+            };
+            *unpacked = UnpackedItem::new(instance, reason.into(), details);
         }
     }
     for alternative in &mut result.alternatives {
@@ -1118,6 +1132,15 @@ fn as_request_error(error: PackError) -> PackError {
     }
 }
 
+/// A malformed `policy` or catalog reference is a malformed request, stated in the rule's own
+/// words.
+fn as_stated_refusal(error: PackError) -> PackError {
+    match error {
+        PackError::InvalidInput(message) => RequestError::new("invalid_value", "", message).into(),
+        other => as_request_error(other),
+    }
+}
+
 // Rating some containers and not others would rank a priced packing against an unpriced one
 // as though the unpriced were free, so a missing tariff is refused before either solver path
 // runs -- a static property of the request, unlike a billed weight past the last bracket,
@@ -1178,7 +1201,8 @@ fn parse_request(object: &Map<String, Value>) -> PackResult<PackingRequest> {
         .iter()
         .map(|value| parse_container(value, length_unit))
         .collect::<PackResult<Vec<_>>>()?;
-    let catalog_versions_used = parse_catalog_versions(object.get("catalog_versions_used"))?;
+    let catalog_versions_used =
+        parse_catalog_versions(object.get("catalog_versions_used")).map_err(as_stated_refusal)?;
     let currency = optional_text(object.get("currency"));
     let fixed_placements = fixed::require_fixed_placement_shapes(
         object.get("fixed_placements"),
@@ -1235,16 +1259,43 @@ fn parse_catalog_versions(value: Option<&Value>) -> PackResult<Vec<Value>> {
                 "catalog_versions_used contains ambiguous duplicate {catalog_id:?}"
             )));
         }
-        for (field, minimum) in [("version", 1_u64), ("effective_at", 0), ("resolved_at", 0)] {
-            if object[field].as_u64().is_none_or(|number| number < minimum) {
-                return Err(PackError::InvalidInput(format!(
-                    "catalog_versions_used[{index}].{field} must be >= {minimum}"
-                )));
-            }
+        let mut admitted = object.clone();
+        for (field, minimum) in [("version", 1), ("effective_at", 0), ("resolved_at", 0)] {
+            let name = format!("catalog_versions_used[{index}].{field}");
+            let number = catalog_integer(&object[field], &name, minimum)?;
+            admitted.insert(field.to_owned(), number.into());
         }
-        parsed.push(reference.clone());
+        parsed.push(Value::Object(admitted));
     }
     Ok(parsed)
+}
+
+/// A catalog reference is echoed in the result, so it is a number every engine holds: a whole
+/// float is that integer, and nothing past `i64` is admitted.
+fn catalog_integer(value: &Value, name: &str, minimum: i64) -> PackResult<i64> {
+    // 2^63, the first float past `i64::MAX`.
+    const PAST_I64: f64 = 9_223_372_036_854_775_808.0;
+    let below = || PackError::InvalidInput(format!("{name} must be >= {minimum}"));
+    let above = || PackError::InvalidInput(format!("{name} must be <= {}", i64::MAX));
+    let number = value.as_number().ok_or_else(below)?;
+    let whole = match number.as_i64() {
+        Some(integer) => integer,
+        None if number.is_u64() => return Err(above()),
+        None => {
+            let float = number.as_f64().ok_or_else(below)?;
+            if float.fract() != 0.0 || float < minimum as f64 {
+                return Err(below());
+            }
+            if float >= PAST_I64 {
+                return Err(above());
+            }
+            float as i64
+        }
+    };
+    if whole < minimum {
+        return Err(below());
+    }
+    Ok(whole)
 }
 
 fn parse_config(value: Option<&Value>, length_unit: &str) -> PackResult<PackingConfig> {
@@ -1275,10 +1326,9 @@ fn parse_config(value: Option<&Value>, length_unit: &str) -> PackResult<PackingC
     }
     let dimensional_weight_divisor = match map.get("dimensional_weight_divisor") {
         None => None,
-        Some(value) => value
-            .as_u64()
+        Some(value) => json_integer(value)
             .filter(|value| *value > 0)
-            .map(|value| value as i128)
+            .map(i128::from)
             .map(Some)
             .ok_or_else(|| {
                 PackError::InvalidInput(
@@ -1524,7 +1574,7 @@ fn parse_item(value: &Value, unit: &str) -> PackResult<Item> {
     };
     let max_compression_pressure_kpa = map
         .get("max_compression_pressure_kpa")
-        .and_then(Value::as_i64);
+        .and_then(json_integer);
     let hull_vertices = admit_shape(
         shape_type,
         parse_hull_vertices(map.get("hull_vertices"), unit)?,
@@ -1558,7 +1608,7 @@ fn parse_item(value: &Value, unit: &str) -> PackResult<Item> {
         group: map.get("group").and_then(Value::as_str).map(str::to_owned),
         tags: string_set(map.get("tags")),
         incompatible_tags: string_set(map.get("incompatible_tags")),
-        priority: map.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
+        priority: map.get("priority").and_then(json_integer).unwrap_or(0) as i32,
         metadata: object_map(map.get("metadata")),
         nesting_height,
         max_stacked_items: optional_usize(map, "max_stacked_items", "item")?,
@@ -1816,9 +1866,14 @@ fn parse_made_to_measure(value: Option<&Value>, unit: &str) -> PackResult<Option
         increment: sides("increment")?,
         cost_per_square_metre_minor: map
             .get("cost_per_square_metre_minor")
-            .and_then(Value::as_i64)
+            .and_then(json_integer)
             .unwrap_or(0),
-        tare_per_square_metre: parse_optional_weight(map.get("tare_per_square_metre"), "g")?.0,
+        tare_per_square_metre: parse_optional_weight(
+            map.get("tare_per_square_metre")
+                .filter(|value| !value.is_null()),
+            "g",
+        )?
+        .0,
         outer_allowance: sides("outer_allowance")?,
     }))
 }
@@ -1982,6 +2037,7 @@ fn parse_axles(value: Option<&Value>, unit: &str) -> PackResult<Option<[Axle; 2]
             )?,
             max_load: map
                 .get("max_load")
+                .filter(|value| !value.is_null())
                 .map(|value| Weight::parse(value, "g"))
                 .transpose()?,
         })
@@ -2261,10 +2317,19 @@ fn with_solving_frames(request: &PackingRequest) -> PackingRequest {
 
 fn validate_request(request: &PackingRequest) -> PackResult<()> {
     refuse_foreign_currencies(request)?;
-    if request.items.is_empty() || request.containers.is_empty() {
-        return Err(PackError::InvalidInput(
-            "items and containers are required".into(),
-        ));
+    let refused = |detail: &str| Err(RequestError::new("invalid_value", "", detail).into());
+    if request.containers.iter().any(|container| {
+        container
+            .outer_dimensions
+            .is_some_and(|outer| !container.inner_dimensions.fits_inside(outer))
+    }) {
+        return refused("outer dimensions cannot be smaller than inner dimensions");
+    }
+    if request.items.is_empty() {
+        return refused("at least one item is required");
+    }
+    if request.containers.is_empty() {
+        return refused("at least one container is required");
     }
     if !(0.0..=1.0).contains(&request.config.minimum_support_ratio) {
         return Err(PackError::InvalidInput(
@@ -2576,8 +2641,8 @@ const MAX_EXACT_STOP_INDEX: u64 = (1u64 << 53) - 1;
 fn optional_stop_index(map: &Map<String, Value>) -> PackResult<Option<usize>> {
     match map.get("stop_index") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
+        Some(value) => json_integer(value)
+            .and_then(|number| u64::try_from(number).ok())
             .filter(|number| *number <= MAX_EXACT_STOP_INDEX)
             .and_then(|number| usize::try_from(number).ok())
             .map(Some)
@@ -2591,9 +2656,8 @@ fn optional_stop_index(map: &Map<String, Value>) -> PackResult<Option<usize>> {
 
 fn optional_usize(map: &Map<String, Value>, key: &str, scope: &str) -> PackResult<Option<usize>> {
     match map.get(key) {
-        None => Ok(None),
-        Some(value) => value
-            .as_u64()
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => json_integer(value)
             .and_then(|number| usize::try_from(number).ok())
             .map(Some)
             .ok_or_else(|| {
@@ -3394,6 +3458,25 @@ mod model_builder_tests {
     }
 
     #[test]
+    fn a_board_tare_that_is_no_weight_is_refused() {
+        let machine = json!({"made_to_measure": {
+            "minimum": {"length": "10", "width": "10", "height": "10"},
+            "increment": {"length": "1", "width": "1", "height": "1"},
+            "tare_per_square_metre": "heavy"
+        }});
+        assert!(container(machine).contains("heavy"));
+    }
+
+    #[test]
+    fn a_refusal_with_a_code_of_its_own_keeps_it() {
+        let refused = as_stated_refusal(PackError::UnsupportedFeature("x".into()));
+        assert_eq!(
+            refused.to_string(),
+            PackError::UnsupportedFeature("x".into()).to_string()
+        );
+    }
+
+    #[test]
     fn catalog_references_must_be_canonical() {
         let reference =
             json!({"catalog_id": "items", "version": 1, "effective_at": 0, "resolved_at": 0});
@@ -3923,7 +4006,7 @@ mod model_builder_tests {
     fn a_built_request_needs_items_nesting_and_obstacles_that_fit() {
         let mut empty = valid_request();
         empty.items.clear();
-        assert!(refusal(validate_request(&empty)).contains("items and containers are required"));
+        assert!(refusal(validate_request(&empty)).contains("at least one item is required"));
 
         let mut nested = valid_request();
         nested.items[0].nesting_height = Some(nested.items[0].dimensions.height);

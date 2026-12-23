@@ -362,10 +362,7 @@ pub(crate) fn check_groups(request: &Json, result: &Json, issues: &mut Vec<Issue
         let total = expected.get(group)?.copied().unwrap_or(0);
         expected.insert(
             group,
-            add(
-                total,
-                raw.field("quantity", &Json::Int(1))?.int("quantity")?,
-            )?,
+            add(total, raw.integer_field("quantity")?.unwrap_or(1))?,
         )?;
     }
     let mut names: Vec<&Json> = located.iter().map(|(group, _)| group).collect();

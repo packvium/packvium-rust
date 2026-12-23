@@ -1,4 +1,7 @@
-use super::extreme::{billed_dimensional_weight, ranks_by_volume, score_solution};
+use super::extreme::{
+    OpenedContainers, billed_dimensional_weight, containers_needed, keep_cheaper_plan,
+    ranks_by_volume, score_solution,
+};
 use super::maximal::{Space, subtract_all};
 use crate::deadline::Deadline;
 use crate::geometry::{Aabb, Dimensions, Point, Rotation, ShapeType};
@@ -83,8 +86,8 @@ fn with_block_node_limit(request: &PackingRequest) -> Cow<'_, PackingRequest> {
     Cow::Owned(bounded)
 }
 
-/// Whether the lattice can express the whole request as the one block start `fast` and
-/// `balanced` add. [`supports`] already admits rigid boxes only. And no request-wide
+/// Whether the lattice can express the whole request as the one block start the portfolio
+/// adds. [`supports`] already admits rigid boxes only. And no request-wide
 /// support ratio: a block set in a maximal space may overhang the
 /// block beneath it, which the independent validator would refuse for the whole answer.
 pub(crate) fn supports_block_start(
@@ -94,28 +97,31 @@ pub(crate) fn supports_block_start(
     supports(request, constraints) && request.config.minimum_support_ratio == 0.0
 }
 
-/// The block start `fast` and `balanced` add to their own; the caller has already
+/// The block start the portfolio adds to a profile's own; the caller has already
 /// established [`supports_block_start`].
 ///
-/// Those profiles leave `container_plan_node_limit` at one, so the start carries its own
-/// bound ([`with_block_node_limit`]). `fast` is latency-bound and enumerates one mode,
-/// the one its objective ranks by; `balanced` enumerates both, as `quality` does. Same O(B*S*T*R*X*Y) time and O(S+n) space as
+/// It carries its own node bound under every profile, so a lattice start after it stays
+/// bounded whatever the caller set. It enumerates one mode, the one the objective ranks by,
+/// under `fast`, which is latency-bound, and for one item type, where the most pieces are
+/// also the most volume; otherwise both. Same O(B*S*T*R*X*Y) time and O(S+n) space as
 /// [`pack_homogeneous_blocks`], with X*Y capped at `BLOCK_START_NODE_LIMIT` per mode.
 pub(crate) fn pack_block_start(
     request: &PackingRequest,
     items: &[ItemInstance],
     deadline: &Deadline,
 ) -> PackingResult {
+    let mut bounded = request.clone();
+    bounded.config.container_plan_node_limit = BLOCK_START_NODE_LIMIT;
     pack_blocks(
-        &with_block_node_limit(request),
+        &bounded,
         items,
-        block_start_modes(&request.config),
+        block_start_modes(&request.config, request.items.len() == 1),
         deadline,
     )
 }
 
-fn block_start_modes(config: &PackingConfig) -> &'static [bool] {
-    if config.profile != SolverProfile::Fast {
+fn block_start_modes(config: &PackingConfig, one_item_type: bool) -> &'static [bool] {
+    if config.profile != SolverProfile::Fast && !one_item_type {
         return &[COUNT_FIRST, VOLUME_FIRST];
     }
     if ranks_by_volume(config) {
@@ -133,99 +139,29 @@ fn pack_blocks(
 ) -> PackingResult {
     let deadline = &deadline.for_start();
     let started = deadline.now_ns();
-    let mut remaining = items.to_vec();
-    let mut packed = Vec::new();
     let mut metrics = SolverMetrics::default();
-    let mut inventory = request
-        .containers
-        .iter()
-        .map(|container| (container.id.clone(), container.quantity))
-        .collect::<BTreeMap<_, _>>();
-    // Numbered per container type, as every other solver and engine does (`small#1`, `large#1`).
-    let mut opened = BTreeMap::<String, usize>::new();
-    let maximum = request.config.max_containers.unwrap_or_else(|| {
-        request
+    let mut plan = OpenedContainers {
+        packed: Vec::new(),
+        remaining: items.to_vec(),
+        inventory: request
             .containers
             .iter()
-            .map(|container| container.quantity.unwrap_or(items.len()))
-            .sum()
-    });
-
-    let mut ordered = request.containers.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|container| {
-        (
-            container.cost_minor,
-            container.inner_dimensions.volume(),
-            &container.id,
-        )
-    });
-
-    while !remaining.is_empty() && packed.len() < maximum && !deadline.expired() {
-        let mut trials = Vec::new();
-        for container in &ordered {
-            if inventory.get(&container.id).copied().flatten() == Some(0) {
-                continue;
-            }
-            let (candidate, next, reached) = pack_one(
-                container,
-                opened.get(&container.id).copied().unwrap_or(0) + 1,
-                &remaining,
-                request,
-                modes,
-                deadline,
-                &mut metrics,
-            );
-            if candidate.placements.is_empty() {
-                continue;
-            }
-            let unused = container.inner_dimensions.volume() - candidate.used_volume();
-            // Under `lowest_landed_cost` the round ranks in the money the finished
-            // score will charge: the block loader commits this trial verbatim,
-            // so its billed weight is final here and the tariff can simply be read. An
-            // unpriceable trial sorts behind every priceable alternative instead of
-            // winning on progress. Under `maximum_volume` the round ranks in the volume
-            // the trial loaded, ahead of how many pieces that leaves. Zero for every
-            // other objective, leaving the progress-first key below unchanged.
-            let lead = if ranks_by_volume(&request.config) {
-                -candidate.used_volume()
-            } else if request.config.objective == "lowest_landed_cost" {
-                let dimensional = billed_dimensional_weight(&candidate, &request.config);
-                let billed = i128::from(candidate.gross_weight().0).max(dimensional);
-                container
-                    .rate_table
-                    .as_ref()
-                    .and_then(|table| table.charge_minor(RateTable::grams_saturating(billed)))
-                    .map_or(i128::MAX, i128::from)
-            } else {
-                0
-            };
-            trials.push((
-                lead,
-                next.len(),
-                container.cost_minor,
-                unused,
-                container.id.clone(),
-                candidate,
-                next,
-                reached,
-            ));
-            if deadline.expired() {
-                break;
-            }
-        }
-        let Some((_, _, _, _, id, candidate, next, _)) = trials
-            .into_iter()
-            .min_by(|a, b| (a.0, a.1, a.2, a.3, &a.4).cmp(&(b.0, b.1, b.2, b.3, &b.4)))
-        else {
-            break;
-        };
-        if let Some(Some(quantity)) = inventory.get_mut(&id) {
-            *quantity = quantity.saturating_sub(1);
-        }
-        *opened.entry(id).or_default() += 1;
-        packed.push(candidate);
-        remaining = next;
-    }
+            .map(|container| (container.id.clone(), container.quantity))
+            .collect(),
+        sequences: BTreeMap::new(),
+    };
+    keep_cheaper_plan(
+        request,
+        deadline,
+        &mut metrics,
+        &mut plan,
+        |metrics, plan, projected_cost| {
+            block_rounds(request, modes, deadline, metrics, plan, projected_cost)
+        },
+    );
+    let OpenedContainers {
+        packed, remaining, ..
+    } = plan;
 
     let timed_out = deadline.expired();
     let unpacked = remaining
@@ -274,6 +210,104 @@ fn pack_blocks(
         objective: request.config.objective.clone(),
         catalog_versions_used: Vec::new(),
         currency: None,
+    }
+}
+
+/// Opens containers one round at a time, each the trial that ranks first: by the pieces it
+/// seats, or under `projected_cost` by what opening its type for all that is left would cost.
+fn block_rounds(
+    request: &PackingRequest,
+    modes: &[bool],
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+    plan: &mut OpenedContainers,
+    projected_cost: bool,
+) {
+    let maximum = request.config.max_containers.unwrap_or_else(|| {
+        request
+            .containers
+            .iter()
+            .map(|container| container.quantity.unwrap_or(plan.remaining.len()))
+            .sum()
+    });
+
+    let mut ordered = request.containers.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|container| {
+        (
+            container.cost_minor,
+            container.inner_dimensions.volume(),
+            &container.id,
+        )
+    });
+
+    while !plan.remaining.is_empty() && plan.packed.len() < maximum && !deadline.expired() {
+        let mut trials = Vec::new();
+        for container in &ordered {
+            if plan.inventory.get(&container.id).copied().flatten() == Some(0) {
+                continue;
+            }
+            let (candidate, next, reached) = pack_one(
+                container,
+                plan.sequences.get(&container.id).copied().unwrap_or(0) + 1,
+                &plan.remaining,
+                request,
+                modes,
+                deadline,
+                metrics,
+            );
+            if candidate.placements.is_empty() {
+                continue;
+            }
+            let unused = container.inner_dimensions.volume() - candidate.used_volume();
+            // Under `lowest_landed_cost` the round ranks in the money the finished
+            // score will charge: the block loader commits this trial verbatim,
+            // so its billed weight is final here and the tariff can simply be read. An
+            // unpriceable trial sorts behind every priceable alternative instead of
+            // winning on progress. Under `maximum_volume` the round ranks in the volume
+            // the trial loaded, ahead of how many pieces that leaves. Zero for every
+            // other objective, leaving the progress-first key below unchanged.
+            let lead = if projected_cost {
+                let placed = (plan.remaining.len() - next.len()) as i128;
+                i128::from(container.cost_minor) * containers_needed(plan.remaining.len(), placed)
+            } else if ranks_by_volume(&request.config) {
+                -candidate.used_volume()
+            } else if request.config.objective == "lowest_landed_cost" {
+                let dimensional = billed_dimensional_weight(&candidate, &request.config);
+                let billed = i128::from(candidate.gross_weight().0).max(dimensional);
+                container
+                    .rate_table
+                    .as_ref()
+                    .and_then(|table| table.charge_minor(RateTable::grams_saturating(billed)))
+                    .map_or(i128::MAX, i128::from)
+            } else {
+                0
+            };
+            trials.push((
+                lead,
+                next.len(),
+                container.cost_minor,
+                unused,
+                container.id.clone(),
+                candidate,
+                next,
+                reached,
+            ));
+            if deadline.expired() {
+                break;
+            }
+        }
+        let Some((_, _, _, _, id, candidate, next, _)) = trials
+            .into_iter()
+            .min_by(|a, b| (a.0, a.1, a.2, a.3, &a.4).cmp(&(b.0, b.1, b.2, b.3, &b.4)))
+        else {
+            break;
+        };
+        if let Some(Some(quantity)) = plan.inventory.get_mut(&id) {
+            *quantity = quantity.saturating_sub(1);
+        }
+        *plan.sequences.entry(id).or_default() += 1;
+        plan.packed.push(candidate);
+        plan.remaining = next;
     }
 }
 
@@ -1056,16 +1090,20 @@ mod tests {
             ..PackingConfig::default()
         };
         assert_eq!(
-            block_start_modes(&config(SolverProfile::Fast, "default")),
+            block_start_modes(&config(SolverProfile::Fast, "default"), false),
             [COUNT_FIRST]
         );
         assert_eq!(
-            block_start_modes(&config(SolverProfile::Fast, "maximum_volume")),
+            block_start_modes(&config(SolverProfile::Fast, "maximum_volume"), false),
             [VOLUME_FIRST]
         );
         assert_eq!(
-            block_start_modes(&config(SolverProfile::Balanced, "maximum_volume")),
+            block_start_modes(&config(SolverProfile::Balanced, "maximum_volume"), false),
             [COUNT_FIRST, VOLUME_FIRST]
+        );
+        assert_eq!(
+            block_start_modes(&config(SolverProfile::Balanced, "default"), true),
+            [COUNT_FIRST]
         );
     }
 
@@ -1341,5 +1379,61 @@ mod tests {
                 .unwrap();
 
         assert_eq!(value["containers"][0]["container_type"], "container_a");
+    }
+
+    /// Six cubes and four slabs fit one dear box, or two cheap ones at a fifth of its price.
+    fn dear_or_two_cheap(max_search_nodes: usize) -> serde_json::Value {
+        let request = serde_json::json!({
+            "units": {"length": "mm"},
+            "configuration": {
+                "solver_profile": "fast",
+                "time_limit_ms": 60_000,
+                "objective": "lowest_cost",
+                "solvers": ["homogeneous_blocks"],
+                "effort_budget": {"max_search_nodes": max_search_nodes}
+            },
+            "items": [
+                {"id": "cube", "quantity": 6, "dimensions": {"length": "100", "width": "100", "height": "100"}},
+                {"id": "slab", "quantity": 4, "dimensions": {"length": "100", "width": "100", "height": "50"}}
+            ],
+            "containers": [
+                {"id": "dear", "inner_dimensions": {"length": "200", "width": "200", "height": "200"}, "cost_minor": 1000},
+                {"id": "cheap", "inner_dimensions": {"length": "200", "width": "200", "height": "100"}, "cost_minor": 100}
+            ]
+        });
+        serde_json::from_str(&pack_json(&request.to_string()).expect("solve")).unwrap()
+    }
+
+    fn opens_two_cheap_boxes(result: &serde_json::Value) -> bool {
+        let containers = result["containers"].as_array().unwrap();
+        containers.len() == 2
+            && containers
+                .iter()
+                .all(|container| container["container_type"] == "cheap")
+    }
+
+    #[test]
+    fn lowest_cost_keeps_the_cheaper_of_the_two_container_plans() {
+        let result = dear_or_two_cheap(1_000_000);
+        assert!(opens_two_cheap_boxes(&result), "{result}");
+        assert_eq!(result["summary"]["unpacked_item_count"], 0);
+        assert_eq!(result["termination"]["any_start_truncated"], false);
+    }
+
+    #[test]
+    fn a_cheaper_plan_a_budget_leaves_unfinished_is_never_dropped_in_silence() {
+        // Every budget either finds the cheaper plan or says a larger one could change it.
+        let mut cut_with_the_first_plan_complete = false;
+        for budget in 1..200 {
+            let result = dear_or_two_cheap(budget);
+            let truncated = result["termination"]["any_start_truncated"] == true;
+            assert!(
+                opens_two_cheap_boxes(&result) || truncated,
+                "{budget}: {result}"
+            );
+            cut_with_the_first_plan_complete |=
+                truncated && result["summary"]["unpacked_item_count"] == 0;
+        }
+        assert!(cut_with_the_first_plan_complete);
     }
 }

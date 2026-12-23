@@ -38,6 +38,9 @@ impl IndependentValidator {
                 "packed and unpacked items do not match request",
             );
         }
+        for detail in partial_groups(request, &result.containers) {
+            issue(&mut issues, "group_partial", &detail);
+        }
         ValidationReport {
             valid: issues.is_empty(),
             issues,
@@ -251,6 +254,39 @@ impl IndependentValidator {
         validate_fixed_placements(request, containers, &mut issues);
         (issues, seen)
     }
+}
+
+/// Each group with some members placed and some not, as `<group>: <placed>/<members> packed`,
+/// in group order. O(n log n) time, O(n) space.
+pub(crate) fn partial_groups(
+    request: &PackingRequest,
+    containers: &[PackedContainer],
+) -> Vec<String> {
+    let mut members = BTreeMap::<&str, usize>::new();
+    for item in &request.items {
+        if let Some(group) = &item.group {
+            *members.entry(group).or_default() += item.quantity;
+        }
+    }
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let mut placed = BTreeMap::<&str, BTreeSet<String>>::new();
+    for placement in containers.iter().flat_map(|packed| &packed.placements) {
+        if let Some(group) = &placement.instance.item.group {
+            placed
+                .entry(group)
+                .or_default()
+                .insert(placement.instance.id());
+        }
+    }
+    members
+        .into_iter()
+        .filter_map(|(group, expected)| {
+            let count = placed.get(group).map_or(0, BTreeSet::len);
+            (0 < count && count < expected).then(|| format!("{group}: {count}/{expected} packed"))
+        })
+        .collect()
 }
 
 /// Intersecting placement pairs `(left, right)` with `left < right`, found via a z-bucketed

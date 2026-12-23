@@ -737,7 +737,41 @@ fn check_container(raw: &Value, at: &str, unit: &str, currency: Option<&str>) ->
     })?;
     optional(container, "pallet_overhang_limit", at, |value, field| {
         pallet_overhang_limit(container, value, field, unit)
+    })?;
+    optional(container, "axles", at, |value, field| {
+        axles(value, field, unit, inner_ticks(container, unit)[0])
     })
+}
+
+/// The front and the rear axle, in that order, on the container's own length. Run last of the
+/// container fields, so an existing error always wins. `O(1)`.
+fn axles(raw: &Value, field: &str, unit: &str, length: i128) -> Checked {
+    let entries = list(raw, field)?;
+    let invalid = |detail: &str| Err(RequestError::new("invalid_value", field, detail));
+    if entries.len() != 2 {
+        return invalid("must list exactly the front and the rear axle");
+    }
+    let mut positions = [0; 2];
+    for (index, entry) in entries.iter().enumerate() {
+        let at = join(field, &index.to_string());
+        let axle = object(entry, &at)?;
+        let position = required(axle, "position", &at)?;
+        let position_at = join(&at, "position");
+        measure(position, &position_at, MeasureKind::Length, unit)?;
+        optional(axle, "max_load", &at, |value, field| {
+            measure(value, field, MeasureKind::Weight, "g")
+        })?;
+        positions[index] = measure_ticks(position, unit, MeasureKind::Length)
+            .map_err(|_| wrong_type(&position_at, "must be a measure"))?;
+    }
+    let [front, rear] = positions;
+    if front >= rear {
+        return invalid("must place the front axle nearer the origin than the rear axle");
+    }
+    if rear > length {
+        return invalid("must lie within inner_dimensions length");
+    }
+    Ok(())
 }
 
 /// The two axes `pallet_overhang_limit` requires, in the order they are checked.
@@ -1425,19 +1459,16 @@ fn access_directions(raw: &Value, at: &str) -> Checked {
 fn measure(value: &Value, field: &str, kind: MeasureKind, unit: &str) -> Checked {
     let length = kind == MeasureKind::Length;
     match value {
-        // A fraction in binary floating point is not the decimal the caller wrote.
-        Value::Number(number)
-            if number.is_f64()
-                && json_integer(value).is_none()
-                && whole_beyond_exact(value).is_none() =>
-        {
-            return Err(wrong_type(field, "must be a measure"));
-        }
         Value::Number(_) | Value::String(_) => {}
         Value::Object(map) => require_measure_unit(map, field, kind, unit)?,
         _ => return Err(wrong_type(field, "must be a measure")),
     }
     let amount = value.get("value").unwrap_or(value);
+    // A fraction in binary floating point is not the decimal the caller wrote, bare or
+    // inside a measure object.
+    if amount.is_f64() && json_integer(amount).is_none() && whole_beyond_exact(amount).is_none() {
+        return Err(wrong_type(field, "must be a measure"));
+    }
     // Past 2^53 - 1 a JSON number is the same whole number to every engine however its parser
     // stored it, and its ticks are past the ceiling in every unit.
     if length && let Some(negative) = whole_beyond_exact(amount) {

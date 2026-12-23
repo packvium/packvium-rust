@@ -163,6 +163,65 @@ fn representative_reasons_name_the_value_at_fault() {
 }
 
 #[test]
+fn malformed_axles_are_refused_at_the_value_at_fault() {
+    const AT: &str = "/containers/0/axles";
+    let cases = [
+        (
+            json!({"position": "10"}),
+            "wrong_type",
+            AT.to_owned(),
+            "must be a list",
+        ),
+        (
+            json!([{"position": "10"}]),
+            "invalid_value",
+            AT.to_owned(),
+            "must list exactly the front and the rear axle",
+        ),
+        (
+            json!([{"position": "10"}, 20]),
+            "wrong_type",
+            format!("{AT}/1"),
+            "must be an object",
+        ),
+        (
+            json!([{}, {"position": "20"}]),
+            "missing_field",
+            format!("{AT}/0/position"),
+            "is required",
+        ),
+        (
+            json!([{"position": "10", "max_load": "-1"}, {"position": "20"}]),
+            "negative_measure",
+            format!("{AT}/0/max_load"),
+            "cannot be negative",
+        ),
+        (
+            json!([{"position": "10"}, {"position": "10"}]),
+            "invalid_value",
+            AT.to_owned(),
+            "must place the front axle nearer the origin than the rear axle",
+        ),
+        (
+            json!([{"position": "10"}, {"position": "201"}]),
+            "invalid_value",
+            AT.to_owned(),
+            "must lie within inner_dimensions length",
+        ),
+    ];
+    for (axles, reason, field, detail) in cases {
+        let mut request = base();
+        request["containers"][0]["axles"] = axles;
+        let error = refused(&request);
+        assert_eq!(
+            (error.reason(), error.field(), error.detail()),
+            (reason, field.as_str(), detail),
+            "{request}"
+        );
+    }
+}
+
+#[test]
 fn a_repeated_id_names_the_later_entry_once_every_entry_is_well_formed() {
     let mut request = base();
     let copy = request["items"][0].clone();
@@ -1139,5 +1198,133 @@ fn a_typed_request_past_the_billed_weight_ceiling_is_refused_as_the_json_path_do
             assert_eq!(error.to_string(), BILLED_PAST_THE_CEILING);
         }
         other => panic!("expected a request error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_policy_that_is_not_an_object_is_a_malformed_request() {
+    let mut request = base();
+    request["policy"] = json!(5);
+    let error = refused(&request);
+    assert_eq!(
+        (error.reason(), error.field(), error.detail()),
+        ("invalid_value", "", "policy must be an object")
+    );
+}
+
+#[test]
+fn an_optional_field_stated_as_null_is_absent() {
+    for edit in [
+        (|r| r["policy"] = Value::Null) as Edit,
+        |r| {
+            r["policy"] = json!({"as_of": 0, "shipment": null, "rules": [{
+                "id": "cold", "version": 1, "effective_at": 0, "priority": 0, "applies_to": null,
+                "separate_tags": {"tag": "a", "from_tag": "b"}}]});
+        },
+        |r| {
+            r["containers"][0]["axles"] = json!([{"position": "0", "max_load": null},
+                                                  {"position": "10"}])
+        },
+        |r| {
+            r["containers"][0]["made_to_measure"] = json!({
+                "minimum": {"length": "100", "width": "100", "height": "100"},
+                "increment": {"length": "100", "width": "100", "height": "100"},
+                "tare_per_square_metre": null});
+        },
+    ] {
+        let mut request = base();
+        edit(&mut request);
+        pack_json(&request.to_string()).unwrap_or_else(|error| panic!("{request}: {error}"));
+    }
+}
+
+#[test]
+fn a_whole_float_is_the_integer_it_spells() {
+    let mut request = base();
+    request["items"][0]["max_stacked_items"] = json!(2.0);
+    request["items"][0]["stop_index"] = json!(1.0);
+    request["configuration"]["dimensional_weight_divisor"] = json!(139.0);
+    request["catalog_versions_used"] =
+        json!([{"catalog_id": "c", "version": 2.0, "effective_at": 0.0, "resolved_at": 0}]);
+    let answer: Value = serde_json::from_str(&pack_json(&request.to_string()).unwrap()).unwrap();
+    assert_eq!(
+        answer["catalog_versions_used"],
+        json!([{"catalog_id": "c", "version": 2, "effective_at": 0, "resolved_at": 0}])
+    );
+}
+
+#[test]
+fn a_catalog_number_past_i64_is_refused_by_its_ceiling() {
+    for version in [json!(9_223_372_036_854_775_808_u64), json!(1.0e30)] {
+        let mut request = base();
+        request["catalog_versions_used"] = json!([
+            {"catalog_id": "c", "version": version, "effective_at": 0, "resolved_at": 0}]);
+        let error = refused(&request);
+        assert_eq!(
+            (error.reason(), error.field(), error.detail()),
+            (
+                "invalid_value",
+                "",
+                "catalog_versions_used[0].version must be <= 9223372036854775807"
+            )
+        );
+    }
+}
+
+#[test]
+fn an_empty_list_an_empty_id_and_an_outer_size_below_the_inner_one_are_refused() {
+    let smaller = json!({"length": "10", "width": "4000", "height": "4000"});
+    let changes: [&dyn Fn(&mut Value); 5] = [
+        &|request| request["items"] = json!([]),
+        &|request| request["containers"] = json!([]),
+        &|request| request["items"][0]["id"] = json!(""),
+        &|request| request["containers"][0]["id"] = json!(""),
+        &|request| request["containers"][0]["outer_dimensions"] = smaller.clone(),
+    ];
+    for change in changes {
+        let mut request = base();
+        change(&mut request);
+        let error = refused(&request);
+        assert_eq!(
+            (error.code(), error.reason(), error.field()),
+            ("invalid_request", "invalid_value", ""),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn a_fraction_inside_a_measure_object_is_not_a_measure() {
+    let mut request = base();
+    request["items"][0]["weight"] = json!({"value": 1.5});
+    let error = refused(&request);
+    assert_eq!(
+        (error.reason(), error.field(), error.detail()),
+        ("wrong_type", "/items/0/weight", "must be a measure")
+    );
+    request["items"][0]["weight"] = json!({"value": 1.0});
+    assert!(pack_json(&request.to_string()).is_ok());
+}
+
+#[test]
+fn a_catalog_reference_number_no_engine_can_hold_is_refused_in_its_own_words() {
+    for (version, detail) in [
+        (json!(1.5), "catalog_versions_used[0].version must be >= 1"),
+        (
+            json!(1e19),
+            "catalog_versions_used[0].version must be <= 9223372036854775807",
+        ),
+        (
+            json!(u64::MAX),
+            "catalog_versions_used[0].version must be <= 9223372036854775807",
+        ),
+    ] {
+        let mut request = base();
+        request["catalog_versions_used"] = json!([{
+            "catalog_id": "items", "version": version, "effective_at": 0,
+            "resolved_at": 0
+        }]);
+        let error = refused(&request);
+        assert_eq!((error.reason(), error.detail()), ("invalid_value", detail));
     }
 }

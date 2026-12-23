@@ -480,3 +480,20 @@ fn a_whole_float_is_the_integer_it_spells() {
         quote_json(&quote_call(&tariff_document(TARIFF), shipment()))
     );
 }
+
+#[test]
+fn a_membership_predicate_over_a_scalar_is_refused_once_it_is_reached() {
+    for (operator, value) in [("in", "5"), ("not_in", "5"), ("not_in", "true")] {
+        let call = policy_call(value, r#"{"x":1}"#).replace("equals", operator);
+        assert_eq!(
+            evaluate_policy_json(&call).unwrap_err().to_string(),
+            "document.policy_rules: an in/not_in predicate needs a list, object or string value",
+            "{operator} {value}"
+        );
+        let unreached = policy_call(value, "{}").replace("equals", operator);
+        assert!(
+            evaluate_policy_json(&unreached).is_ok(),
+            "{operator} {value}"
+        );
+    }
+}

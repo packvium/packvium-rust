@@ -962,3 +962,27 @@ fn an_axle_balanced_point_seats_the_envelope_under_a_clearance() {
         );
     }
 }
+
+#[test]
+fn an_item_turned_no_taller_than_its_nesting_height_stacks_as_a_plain_column() {
+    for (item, nesting, container) in [
+        (["30", "10", "20"], "15", ["40", "30", "40"]),
+        (["279.4", "76.2", "228.6"], "152.4", ["508", "558.8", "381"]),
+    ] {
+        let size = |[length, width, height]: [&str; 3]| serde_json::json!({"length": length, "width": width, "height": height});
+        let request = serde_json::json!({
+            "items": [{"id": "a", "quantity": 3, "dimensions": size(item),
+                       "nesting_height": nesting}],
+            "containers": [{"id": "box", "inner_dimensions": size(container)}],
+        })
+        .to_string();
+        let answer = packvium_core::pack_json(&request).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(result["unpacked_items"], serde_json::json!([]), "{nesting}");
+        assert_eq!(
+            packvium_core::validate_json(&request, &answer).unwrap(),
+            vec![],
+            "{nesting}"
+        );
+    }
+}

@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 
 pub use catalog::CatalogRejection;
 pub use document::CommerceInputError;
+use policy::UnsupportedPredicate;
 pub use policy::{Decision, PolicyScope, SnapshotError};
 pub use rating::{RateBreakdown, RatingRejection, RatingRequest};
 
@@ -119,19 +120,26 @@ pub fn evaluate_policy_json(input: &str) -> Result<String, CommerceInputError> {
         )?;
 
         let decision = if pin == "as_of" {
-            Ok(loaded.policies.evaluate(
-                scope,
-                context,
-                integer(&request["as_of"], "request.as_of")?,
-            ))
+            let as_of = integer(&request["as_of"], "request.as_of")?;
+            Ok(loaded
+                .policies
+                .try_evaluate(scope, context, as_of)
+                .map_err(unanswerable)?)
         } else {
             match pinned_rules(&loaded.policies, &request["rule_versions"])? {
                 Err(rejection) => Err(rejection),
-                Ok(rules) => Ok(policy::decide(&rules, scope, context)),
+                Ok(rules) => Ok(policy::try_decide(&rules, scope, context).map_err(unanswerable)?),
             }
         };
         Ok(decision.map(|decision| json!({"decision": decision_payload(&decision)})))
     })
+}
+
+fn unanswerable(error: UnsupportedPredicate) -> CommerceInputError {
+    CommerceInputError {
+        path: "document.policy_rules".to_owned(),
+        message: error.to_string(),
+    }
 }
 
 /// Report which catalog version a reference resolves to, and what it contains.

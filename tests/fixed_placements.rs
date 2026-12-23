@@ -717,3 +717,30 @@ fn a_fixed_set_that_breaks_the_stacking_group_rule_is_refused_before_search() {
     );
     assert!(pack_json(&unhurried(&accepted).to_string()).is_ok());
 }
+
+#[test]
+fn a_group_a_fixed_member_splits_is_an_invalid_result() {
+    let grams = |value: &str| json!({"value": value, "unit": "g"});
+    let item = json!({"id": "a", "quantity": 2, "group": "h", "weight": grams("1000"),
+        "dimensions": {"length": "100", "width": "100", "height": "100"}});
+    let container = json!({"id": "box", "quantity": 1, "max_payload": grams("1500"),
+        "inner_dimensions": {"length": "200", "width": "100", "height": "100"}});
+    let placement = json!({"item_type": "a", "container_type": "box", "container_instance": 1,
+        "position": {"x": "0", "y": "0", "z": "0"}, "orientation": "LWH"});
+    for profile in ["fast", "balanced", "quality", "exact_small"] {
+        let result = pack(&request(
+            json!([item]),
+            json!([container]),
+            json!([placement]),
+            json!({"solver_profile": profile}),
+        ));
+        assert_eq!(result["status"], "invalid_result", "{profile}");
+        assert_eq!(result["termination"]["code"], "error", "{profile}");
+        assert_eq!(result["optimality"]["code"], "not_proven", "{profile}");
+        assert_eq!(result["warnings"], json!(["group_partial: h: 1/2 packed"]));
+        assert_eq!(
+            result["unpacked_items"][0]["reason"], "group_cannot_fit_together",
+            "{profile}"
+        );
+    }
+}

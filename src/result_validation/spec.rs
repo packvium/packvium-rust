@@ -199,7 +199,7 @@ pub(crate) fn parse_items(request: &Json, unit: &str) -> Res<Ordered<ItemSpec>> 
             id: id.text("an item id")?.to_owned(),
             dimensions: dimensions(raw.at("dimensions")?, unit)?,
             weight: to_ticks(raw.field("weight", &Json::Int(0))?, "g", WEIGHT)?,
-            quantity: raw.field("quantity", &Json::Int(1))?.clone(),
+            quantity: Json::Int(raw.integer_field("quantity")?.unwrap_or(1)),
             allowed_rotations: rotations,
             stackable,
             must_be_on_floor,
@@ -210,17 +210,15 @@ pub(crate) fn parse_items(request: &Json, unit: &str) -> Res<Ordered<ItemSpec>> 
                 raw.field("eligible_container_tags", &EMPTY_LIST)?,
                 "eligible_container_tags",
             )?,
-            max_stacked_items: raw
-                .get_null("max_stacked_items")?
-                .opt_int("max_stacked_items")?,
+            max_stacked_items: raw.integer_field("max_stacked_items")?,
             ground_contact_rule: raw.get_null("ground_contact_rule")?.clone(),
             nesting_height: optional(raw, "nesting_height", |value| to_ticks(value, unit, LENGTH))?,
             incompatible_tags: tag_set(
                 raw.field("incompatible_tags", &EMPTY_LIST)?,
                 "incompatible_tags",
             )?,
-            stop_index: raw.get_null("stop_index")?.opt_int("stop_index")?,
-            value: raw.get_null("value")?.clone(),
+            stop_index: raw.integer_field("stop_index")?,
+            value: raw.integer_field("value")?.map_or(Json::Null, Json::Int),
             shape_type: raw
                 .get_or("shape_type", &Json::str_of("rigid_cuboid"))?
                 .clone(),
@@ -270,10 +268,10 @@ pub(crate) fn parse_containers(request: &Json, unit: &str) -> Res<Ordered<Contai
             inner,
             access_directions: access_directions(raw)?,
             outer: optional(raw, "outer_dimensions", |value| dimensions(value, unit))?,
-            cost_minor: raw.field("cost_minor", &Json::Int(0))?.int("cost_minor")?,
+            cost_minor: raw.integer_field("cost_minor")?.unwrap_or(0),
             max_payload: optional(raw, "max_payload", |value| to_ticks(value, "g", WEIGHT))?,
-            max_items: raw.get_null("max_items")?.opt_int("max_items")?,
-            quantity: raw.get_null("quantity")?.opt_int("quantity")?,
+            max_items: raw.integer_field("max_items")?,
+            quantity: raw.integer_field("quantity")?,
             obstacles: obstacles(raw, unit)?,
             tags: tag_set(raw.field("tags", &EMPTY_LIST)?, "tags")?,
             tag_limits: tag_limits(raw)?,

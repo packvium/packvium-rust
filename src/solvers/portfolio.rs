@@ -5,14 +5,21 @@ use super::{
     pack_block_start, pack_exact_one, pack_homogeneous_blocks, pack_layer_order,
     pack_maximal_order, pack_order, supports_block_start, try_grid, unpriceable_container,
 };
+use crate::bounds;
 use crate::deadline::Deadline;
 use crate::error::PackResult;
 use crate::model::*;
 use crate::solver::{CandidateScorer, ItemOrderStrategy, PlacementConstraint};
+use crate::validation::partial_groups;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
+
+/// The most `items x containers` a block start after a complete lattice may scan.
+/// Every container a start opens walks the items still left, so 10,000 items at six a box
+/// cost seconds there; past this the lattice's own answer stands.
+const BLOCK_START_SCAN_LIMIT: usize = 2_000_000;
 
 pub fn solve_portfolio(
     request: &PackingRequest,
@@ -92,13 +99,38 @@ pub(crate) fn solve_portfolio_with_deadline(
     } else {
         None
     };
+    let restart_limit = request
+        .config
+        .effort_budget
+        .and_then(|budget| budget.max_restarts)
+        .unwrap_or(usize::MAX);
+    // A complete lattice leaves at most the added block start to run, the one start that can
+    // fill the strip a lattice leaves, and so does any lattice under `fast`.
     if !explicit_selection
         && let Some(grid) = grid_result.as_ref()
         && (grid.complete() || request.config.profile == SolverProfile::Fast)
     {
-        return Ok(finalize_single_start(grid.clone(), deadline.expired()));
+        let block_start_may_improve = restart_limit > 1
+            && supports_block_start(request, constraints)
+            && !(grid.complete()
+                && lattice_settles(request, grid, instances.len(), BLOCK_START_SCAN_LIMIT));
+        if !block_start_may_improve {
+            return Ok(finalize_single_start(grid.clone(), deadline.expired()));
+        }
+        let mut results = vec![grid.clone()];
+        let tied = (!deadline.expired())
+            .then(|| pack_block_start(request, &instances, deadline))
+            .and_then(|block| push_if_strictly_better(&mut results, block));
+        return Ok(rank_portfolio(
+            request,
+            results,
+            tied.into_iter().collect(),
+            2,
+            deadline,
+        ));
     }
     let exact_preflight = if enabled("exact_small")
+        && usize::from(grid_result.is_some()) < restart_limit
         && request.config.profile == SolverProfile::ExactSmall
         && instances.len() <= request.config.exact_item_limit
     {
@@ -122,11 +154,11 @@ pub(crate) fn solve_portfolio_with_deadline(
         SolverProfile::Quality => request.config.multi_start_orders.max(12),
         SolverProfile::ExactSmall => request.config.multi_start_orders.min(4),
     };
-    let restart_limit = request
-        .config
-        .effort_budget
-        .and_then(|budget| budget.max_restarts)
-        .unwrap_or(usize::MAX);
+    // Every solver run is a started record and counts against `max_restarts`, so each one
+    // draws on this budget. The grid and preflight runs above have already been made.
+    let mut runs_left = restart_limit
+        .saturating_sub(usize::from(grid_result.is_some()))
+        .saturating_sub(usize::from(exact_preflight.is_some()));
     let needed = target.min(restart_limit);
 
     // Small items first places the most pieces; large items first fills the most space.
@@ -194,14 +226,23 @@ pub(crate) fn solve_portfolio_with_deadline(
     // Planned last, so it runs only where a restart budget covers every start before it.
     let residual_order = (adds_residual_start(request)
         && enabled("extreme_points")
-        && own_planned_start_count < restart_limit)
+        && own_planned_start_count + usize::from(grid_result.is_some()) < restart_limit)
         .then(|| orders.own.first().cloned())
         .flatten();
-    let planned_start_count = own_planned_start_count + usize::from(residual_order.is_some());
+    let planned_start_count =
+        (own_planned_start_count + usize::from(residual_order.is_some())).min(restart_limit);
 
+    let order_solvers = order_solvers(request, &instances);
+    let order_runs = if enabled("extreme_points") || enabled("maximal_spaces") {
+        orders.len() * order_solvers.len()
+    } else {
+        0
+    };
+    // Run before the orders but budgeted after them, so it needs a run they leave over.
     let block_result = if enabled("homogeneous_blocks")
         && (explicit_selection || request.config.profile == SolverProfile::Quality)
         && !deadline.expired()
+        && runs_left > order_runs
     {
         pack_homogeneous_blocks(request, &instances, constraints, deadline).or_else(|| {
             (explicit_selection
@@ -225,6 +266,7 @@ pub(crate) fn solve_portfolio_with_deadline(
     } else {
         None
     };
+    runs_left = runs_left.saturating_sub(usize::from(block_result.is_some()));
     let mut residual_result = None;
     let (mut results, replacement_results) = if enabled("extreme_points")
         || enabled("maximal_spaces")
@@ -245,25 +287,31 @@ pub(crate) fn solve_portfolio_with_deadline(
                     constraints,
                     scorers,
                     greedy_orders,
+                    &order_solvers,
+                    runs_left,
                     deadline,
                 ),
                 orders.own.len(),
             );
             // The beam refines the best of the profile's own orders, so a replacement can add
             // its greedy answer but never take the refinement away from the order that had it.
+            let mut beam_runs = runs_left.saturating_sub(staged.len() + replacement_greedy.len());
             for (name, order) in best_greedy_orders(&staged, &orders.own, QUALITY_BEAM_REFINEMENTS)
             {
-                if deadline.expired() {
+                if deadline.expired() || beam_runs == 0 {
                     break;
                 }
-                staged.extend(run_one_order(
+                let refined = run_one_order(
                     request,
                     constraints,
                     scorers,
                     format!("{name}:beam"),
                     order.clone(),
+                    &order_solvers[..order_solvers.len().min(beam_runs)],
                     deadline,
-                ));
+                );
+                beam_runs = beam_runs.saturating_sub(refined.len());
+                staged.extend(refined);
             }
             (staged, replacement_greedy)
         } else {
@@ -272,6 +320,8 @@ pub(crate) fn solve_portfolio_with_deadline(
                 constraints,
                 scorers,
                 orders.all(),
+                &order_solvers,
+                runs_left,
                 residual_order,
                 deadline,
             );
@@ -281,19 +331,17 @@ pub(crate) fn solve_portfolio_with_deadline(
     } else {
         (Vec::new(), Vec::new())
     };
-    if let Some(result) = block_result
-        && results.len() < restart_limit
-    {
-        results.push(result);
-    }
+    runs_left = runs_left.saturating_sub(results.len() + replacement_results.len());
+    results.extend(block_result);
     if let Some(grid) = grid_result {
         results.push(grid);
     }
     if enabled("layer")
         && (explicit_selection || !matches!(request.config.profile, SolverProfile::Fast))
         && !deadline.expired()
-        && results.len() < restart_limit
+        && runs_left > 0
     {
+        runs_left -= 1;
         results.push(pack_layer_order(
             request,
             &instances,
@@ -305,8 +353,10 @@ pub(crate) fn solve_portfolio_with_deadline(
     if enabled("exact_small")
         && instances.len() <= request.config.exact_item_limit
         && !deadline.expired()
-        && results.len() < restart_limit
+        && (exact_preflight.is_some() || runs_left > 0)
     {
+        // A preflight answer drew its run when it was made.
+        let preflighted = exact_preflight.is_some();
         let exact_result = if let Some(preflight) = exact_preflight {
             Some(preflight)
         } else {
@@ -329,30 +379,23 @@ pub(crate) fn solve_portfolio_with_deadline(
                 deadline,
             ));
         }
+        if !preflighted {
+            runs_left = runs_left.saturating_sub(1);
+        }
     }
     // Last, so a restart budget drops it first and the profile's own starts keep theirs.
     let mut tied_block_start = None;
-    if block_start && !deadline.expired() && results.len() < restart_limit {
+    if block_start && !deadline.expired() && runs_left > 0 {
         let result = pack_block_start(request, &instances, deadline);
-        if strictly_beats_all(&result, &results) {
-            results.push(result);
-        } else {
-            tied_block_start = Some(result);
-        }
+        tied_block_start = push_if_strictly_better(&mut results, result);
     }
     let (replacement_winners, outranked_replacements) =
         outright_winners(replacement_results, &results);
     results.extend(replacement_winners);
     // Like a replacement, it may improve the answer but never take a tie from the profile's
     // own starts, so it is ranked against every other answer once they are all in.
-    let mut tied_residual_start = None;
-    if let Some(result) = residual_result {
-        if strictly_beats_all(&result, &results) {
-            results.push(result);
-        } else {
-            tied_residual_start = Some(result);
-        }
-    }
+    let tied_residual_start =
+        residual_result.and_then(|result| push_if_strictly_better(&mut results, result));
 
     if explicit_selection {
         results.sort_by_key(|result| {
@@ -424,15 +467,37 @@ pub(crate) fn solve_portfolio_with_deadline(
             currency: None,
         });
     }
+    // A replacement or added start that only tied still ran: it keeps its record and loses
+    // its answer.
+    let answerless = outranked_replacements
+        .into_iter()
+        .chain(tied_block_start)
+        .chain(tied_residual_start)
+        .collect();
+    Ok(rank_portfolio(
+        request,
+        results,
+        answerless,
+        planned_start_count,
+        deadline,
+    ))
+}
+
+/// The portfolio's answer from what its starts returned: the best of `results`, with the
+/// others as alternatives. `answerless` ran and is recorded but offers no answer.
+/// O(k log k + k*n) for `k` starts over `n` placements.
+fn rank_portfolio(
+    request: &PackingRequest,
+    mut results: Vec<PackingResult>,
+    answerless: Vec<PackingResult>,
+    planned_start_count: usize,
+    deadline: &Deadline,
+) -> PackingResult {
     let global_deadline_reached = deadline.expired();
     let actual_signatures = results.iter().map(signature).collect::<Vec<_>>();
-    // A replacement or block start that only tied still ran: it keeps its record and loses
-    // its answer.
     let mut start_records = results
         .iter()
-        .chain(&outranked_replacements)
-        .chain(tied_block_start.iter())
-        .chain(tied_residual_start.iter())
+        .chain(&answerless)
         .enumerate()
         .map(|(index, result)| StartRecord {
             id: format!("{}#{}", result.algorithm.solver, index + 1),
@@ -456,9 +521,13 @@ pub(crate) fn solve_portfolio_with_deadline(
             });
         }
     }
+    mark_partial_groups(request, &mut results);
+    // An invalid packing ranks behind every valid one, whatever it scores.
+    let invalid = |result: &PackingResult| result.status == PackingStatus::InvalidResult;
     results.sort_by(|left, right| {
-        left.score
-            .cmp(&right.score)
+        invalid(left)
+            .cmp(&invalid(right))
+            .then_with(|| left.score.cmp(&right.score))
             .then_with(|| left.algorithm.solver.cmp(&right.algorithm.solver))
     });
     results.dedup_by(|left, right| signature(left) == signature(right));
@@ -476,31 +545,56 @@ pub(crate) fn solve_portfolio_with_deadline(
     // runner-up whose tariff cannot price it is dropped before the slice, so the caller
     // still receives up to top_k-1 usable packings when priceable runners exist beyond
     // an unpriceable one (review).
+    let best_is_invalid = invalid(&best);
     best.alternatives = results
         .into_iter()
         .skip(1)
+        .filter(|result| best_is_invalid || !invalid(result))
         .filter(|result| unpriceable_container(&result.containers, &request.config).is_none())
         .take(request.config.top_k.saturating_sub(1))
         .collect();
-    Ok(best)
+    best
 }
 
-/// Whether `fast` or `balanced` adds the block solver to its own starts.
+/// Marks every answer that leaves a group partly packed. Groups are placed whole, so only
+/// a fixed member can split one, and a request without fixed placements costs O(1).
+fn mark_partial_groups(request: &PackingRequest, results: &mut [PackingResult]) {
+    if request.fixed_containers.is_empty() {
+        return;
+    }
+    for result in results {
+        let partial = partial_groups(request, &result.containers);
+        if partial.is_empty() {
+            continue;
+        }
+        result.status = PackingStatus::InvalidResult;
+        result.warnings.extend(
+            partial
+                .into_iter()
+                .map(|detail| format!("group_partial: {detail}")),
+        );
+    }
+}
+
+/// Whether the profile adds the block solver to its own starts.
 ///
 /// Single-type blocks fill a carton load in milliseconds where a per-item search spends
 /// its whole budget, so the low-latency profiles run them as one more start and let the
-/// score decide. Only where the lattice can express the whole request; one item type is
-/// the grid solver's case, and it is exact there. O(n) time, O(1) space.
+/// score decide. One item type gets it under every profile but `quality`, which runs the
+/// block solver itself: a single lattice per container is not always the densest packing,
+/// and the strip it leaves can hold turned copies. Only where the lattice can
+/// express the whole request. O(n) time, O(1) space.
 fn adds_block_start(
     request: &PackingRequest,
     instances: &[ItemInstance],
     constraints: &[Arc<dyn PlacementConstraint>],
 ) -> bool {
-    matches!(
-        request.config.profile,
-        SolverProfile::Fast | SolverProfile::Balanced
-    ) && request.config.solvers.is_empty()
-        && spans_item_types(instances)
+    let adds = match request.config.profile {
+        SolverProfile::Fast | SolverProfile::Balanced => true,
+        SolverProfile::ExactSmall => !spans_item_types(instances),
+        SolverProfile::Quality => false,
+    };
+    adds && request.config.solvers.is_empty()
         && shares_one_ordering_lead(instances, &request.config.objective)
         && supports_block_start(request, constraints)
 }
@@ -535,6 +629,38 @@ fn shares_one_ordering_lead(instances: &[ItemInstance], objective: &str) -> bool
         rest.iter()
             .all(|item| ordering_lead(item, objective) == lead)
     })
+}
+
+/// Whether the search ends at a complete lattice answer.
+///
+/// It does where the score attains the request's lower bound on every position before the
+/// geometric tie-breaks; without a bound nothing is proven. It also ends where the block
+/// start would scan past `scan_limit`, which settles the time and not the question.
+/// O(n log n) for the bound.
+fn lattice_settles(
+    request: &PackingRequest,
+    lattice: &PackingResult,
+    items: usize,
+    scan_limit: usize,
+) -> bool {
+    items.saturating_mul(lattice.containers.len()) > scan_limit
+        || bounds::for_request(request).is_some_and(|bound| {
+            bounds::attains_before_geometry(&request.config.objective, &lattice.score, &bound)
+        })
+}
+
+/// Adds `candidate` to `results` only where it beats every one of them, and returns it
+/// otherwise, so that its start is still recorded.
+fn push_if_strictly_better(
+    results: &mut Vec<PackingResult>,
+    candidate: PackingResult,
+) -> Option<PackingResult> {
+    if strictly_beats_all(&candidate, results) {
+        results.push(candidate);
+        None
+    } else {
+        Some(candidate)
+    }
 }
 
 /// The added block start is there to improve an answer, not to replace an equal one: on a
@@ -668,11 +794,14 @@ fn apply_portfolio_termination(
 ///
 /// On threads it runs alongside the own starts, so it adds one start of work but no wall
 /// time while a core is free; in sequence it runs after them. O(1) beyond the starts.
+#[allow(clippy::too_many_arguments)]
 fn run_orders_with_residual(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
     scorers: &[Arc<dyn CandidateScorer>],
     orders: Vec<(String, Vec<ItemInstance>)>,
+    solvers: &[OrderSolver],
+    run_limit: usize,
     residual: Option<StartOrder>,
     deadline: &Deadline,
 ) -> (Vec<Vec<PackingResult>>, Option<PackingResult>) {
@@ -695,33 +824,63 @@ fn run_orders_with_residual(
     {
         return std::thread::scope(|scope| {
             let handle = scope.spawn(|| run_residual(residual));
-            let own = run_orders(request, constraints, scorers, orders, deadline);
+            let own = run_orders(
+                request,
+                constraints,
+                scorers,
+                orders,
+                solvers,
+                run_limit,
+                deadline,
+            );
             let residual = handle
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             (own, residual)
         });
     }
-    let own = run_orders(request, constraints, scorers, orders, deadline);
+    let own = run_orders(
+        request,
+        constraints,
+        scorers,
+        orders,
+        solvers,
+        run_limit,
+        deadline,
+    );
     (own, residual.and_then(run_residual))
 }
 
 /// Each order's answers, in order; a start the deadline skipped ends the list early.
+///
+/// The first `run_limit` solver runs are made, shared out before any starts, so the threaded
+/// and sequential paths cut the same ones. O(o) beyond the runs for `o` orders.
 fn run_orders(
     request: &PackingRequest,
     constraints: &[Arc<dyn PlacementConstraint>],
     scorers: &[Arc<dyn CandidateScorer>],
     orders: Vec<(String, Vec<ItemInstance>)>,
+    solvers: &[OrderSolver],
+    run_limit: usize,
     deadline: &Deadline,
 ) -> Vec<Vec<PackingResult>> {
+    let mut unshared = run_limit;
+    let orders = orders
+        .into_iter()
+        .map(|order| {
+            let share = solvers.len().min(unshared);
+            unshared -= share;
+            (order, &solvers[..share])
+        })
+        .collect::<Vec<_>>();
     #[cfg(not(target_arch = "wasm32"))]
     if request.config.parallel && orders.len() > 1 {
         return std::thread::scope(|scope| {
             let handles = orders
                 .into_iter()
-                .map(|(name, order)| {
+                .map(|((name, order), share)| {
                     scope.spawn(move || {
-                        run_one_order(request, constraints, scorers, name, order, deadline)
+                        run_one_order(request, constraints, scorers, name, order, share, deadline)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -742,7 +901,9 @@ fn run_orders(
     orders
         .into_iter()
         .take_while(|_| !deadline.expired())
-        .map(|(name, order)| run_one_order(request, constraints, scorers, name, order, deadline))
+        .map(|((name, order), share)| {
+            run_one_order(request, constraints, scorers, name, order, share, deadline)
+        })
         .collect()
 }
 
@@ -758,36 +919,27 @@ fn split_own(
     )
 }
 
-fn run_one_order(
-    request: &PackingRequest,
-    constraints: &[Arc<dyn PlacementConstraint>],
-    scorers: &[Arc<dyn CandidateScorer>],
-    name: String,
-    order: Vec<ItemInstance>,
-    deadline: &Deadline,
-) -> Vec<PackingResult> {
-    if deadline.expired() {
-        return Vec::new();
-    }
+/// One solver run an order gets.
+#[derive(Clone, Copy)]
+enum OrderSolver {
+    ExtremePoints,
+    MaximalSpaces,
+    MaximalFallback,
+}
+
+/// The runs every order of this request gets, in the order they are made. O(n) time.
+fn order_solvers(request: &PackingRequest, instances: &[ItemInstance]) -> Vec<OrderSolver> {
     let enabled = |solver: &str| {
         request.config.solvers.is_empty()
             || request.config.solvers.iter().any(|name| name == solver)
     };
-    let mut results = Vec::new();
+    let mut solvers = Vec::new();
     if enabled("extreme_points") {
-        results.push(pack_order(
-            request,
-            &order,
-            constraints,
-            scorers,
-            &format!("extreme_points:{name}"),
-            deadline,
-        ));
+        solvers.push(OrderSolver::ExtremePoints);
     }
     if enabled("maximal_spaces")
         && (request.config.profile == SolverProfile::Quality || !request.config.solvers.is_empty())
-        && !deadline.expired()
-        && order.iter().all(|item| item.item.group.is_none())
+        && instances.iter().all(|item| item.item.group.is_none())
         // The maximal-space walk opens the first container in a static order and never
         // consults a tariff, so under `lowest_landed_cost` it can commit to the one
         // container the caller cannot buy -- and its unpriceable packings were exactly
@@ -796,13 +948,7 @@ fn run_one_order(
         // the money-ranked greedy below, the way `grid:fallback` does (review).
         && request.config.objective != "lowest_landed_cost"
     {
-        results.push(pack_maximal_order(
-            request,
-            &order,
-            constraints,
-            scorers,
-            deadline,
-        ));
+        solvers.push(OrderSolver::MaximalSpaces);
     }
     // An explicit `maximal_spaces` pin under `lowest_landed_cost` still deserves an
     // answer: the money-ranked greedy stands in, so the pin refuses nothing a priceable
@@ -810,18 +956,42 @@ fn run_one_order(
     if enabled("maximal_spaces")
         && !request.config.solvers.is_empty()
         && request.config.objective == "lowest_landed_cost"
-        && !deadline.expired()
     {
-        results.push(pack_order(
+        solvers.push(OrderSolver::MaximalFallback);
+    }
+    solvers
+}
+
+fn run_one_order(
+    request: &PackingRequest,
+    constraints: &[Arc<dyn PlacementConstraint>],
+    scorers: &[Arc<dyn CandidateScorer>],
+    name: String,
+    order: Vec<ItemInstance>,
+    solvers: &[OrderSolver],
+    deadline: &Deadline,
+) -> Vec<PackingResult> {
+    let greedy = |solver_name: String| {
+        pack_order(
             request,
             &order,
             constraints,
             scorers,
-            &format!("maximal_spaces:fallback:{name}"),
+            &solver_name,
             deadline,
-        ));
-    }
-    results
+        )
+    };
+    solvers
+        .iter()
+        .take_while(|_| !deadline.expired())
+        .map(|solver| match solver {
+            OrderSolver::ExtremePoints => greedy(format!("extreme_points:{name}")),
+            OrderSolver::MaximalSpaces => {
+                pack_maximal_order(request, &order, constraints, scorers, deadline)
+            }
+            OrderSolver::MaximalFallback => greedy(format!("maximal_spaces:fallback:{name}")),
+        })
+        .collect()
 }
 
 /// The keys every built-in item ordering starts with.
@@ -1176,8 +1346,10 @@ fn signature(result: &PackingResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{shuffle_seed, swap_index};
+    use super::{lattice_settles, shuffle_seed, swap_index};
     use crate::api::pack_json;
+    use crate::deadline::Deadline;
+    use crate::solvers::try_grid;
     use serde_json::{Value, json};
 
     /// Python's `seed % 2**31` and PHP's corrected remainder: a seed and its residue are
@@ -1388,14 +1560,11 @@ mod tests {
         rest["quantity"] = json!(3);
         let mut floor_only = carton("floor", 250, 140);
         floor_only["must_be_on_floor"] = json!(true);
-        let mut one_type = carton("only", 250, 140);
-        one_type["quantity"] = json!(4);
         let scenes = [
             (
                 json!({"solver_profile": "balanced", "solvers": ["extreme_points"]}),
                 four_similar_cartons(),
             ),
-            (json!({"solver_profile": "balanced"}), json!([one_type])),
             (
                 json!({"solver_profile": "balanced"}),
                 json!([prioritised, rest]),
@@ -1412,6 +1581,95 @@ mod tests {
         for (configuration, items) in scenes {
             let result = solve(configuration.clone(), items, carton_box());
             assert_eq!(block_starts(&result), 0, "{configuration}");
+        }
+    }
+
+    /// Six lie flat in this box as one lattice, and seven with two turned into the strip
+    /// it leaves.
+    fn strip_load(quantity: usize) -> (Value, Value) {
+        (
+            json!([{"id": "carton", "quantity": quantity,
+                    "dimensions": {"length": "100", "width": "200", "height": "200"}}]),
+            json!([{"id": "box",
+                    "inner_dimensions": {"length": "500", "width": "300", "height": "200"}}]),
+        )
+    }
+
+    fn start_names(result: &Value) -> Vec<String> {
+        result["termination"]["starts"]
+            .as_array()
+            .expect("start records")
+            .iter()
+            .map(|start| start["id"].as_str().expect("start id").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_complete_lattice_that_attains_the_bound_ends_the_search() {
+        let (items, containers) = strip_load(6);
+        for profile in ["fast", "balanced", "quality"] {
+            let result = solve(
+                json!({"solver_profile": profile}),
+                items.clone(),
+                containers.clone(),
+            );
+            assert_eq!(start_names(&result), ["grid"], "{profile}");
+        }
+    }
+
+    #[test]
+    fn a_lattice_above_the_bound_leaves_only_the_block_start_to_run() {
+        let (items, containers) = strip_load(14);
+        for profile in ["fast", "balanced", "quality", "exact_small"] {
+            for coordinates in [true, false] {
+                let configuration = json!({"solver_profile": profile,
+                                           "require_placement_coordinates": coordinates});
+                let result = solve(configuration, items.clone(), containers.clone());
+                assert_eq!(
+                    start_names(&result),
+                    ["grid#1", "homogeneous_blocks#2"],
+                    "{profile}"
+                );
+                assert_eq!(result["summary"]["container_count"], 2, "{profile}");
+                assert_eq!(result["algorithm"]["solver"], "homogeneous_blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_budget_of_one_leaves_the_lattice_alone() {
+        let (items, containers) = strip_load(14);
+        let result = solve(
+            json!({"effort_budget": {"max_restarts": 1}}),
+            items,
+            containers,
+        );
+        assert_eq!(start_names(&result), ["grid"]);
+        assert_eq!(result["summary"]["container_count"], 3);
+    }
+
+    #[test]
+    fn an_incomplete_lattice_is_completed_by_the_block_start_under_fast() {
+        let (items, mut containers) = strip_load(7);
+        containers[0]["quantity"] = json!(1);
+        let result = solve(json!({"solver_profile": "fast"}), items, containers);
+        assert_eq!(result["summary"]["unpacked_item_count"], 0);
+        assert_eq!(result["algorithm"]["solver"], "homogeneous_blocks");
+    }
+
+    #[test]
+    fn a_lattice_answer_stands_where_a_block_start_would_scan_too_much() {
+        for coordinates in [true, false] {
+            let (items, containers) = strip_load(14);
+            let request = crate::api::request_from_json(&json!({
+                "units": {"length": "mm"}, "items": items, "containers": containers,
+                "configuration": {"require_placement_coordinates": coordinates}
+            }))
+            .expect("a valid request");
+            let deadline = Deadline::new(request.config.time_limit_ms);
+            let lattice = try_grid(&request, &deadline).expect("a lattice");
+            assert!(!lattice_settles(&request, &lattice, 14, 14 * 3));
+            assert!(lattice_settles(&request, &lattice, 14, 14 * 3 - 1));
         }
     }
 
@@ -1461,6 +1719,80 @@ mod tests {
 
         let truncated = u64::from(state as u32);
         assert_ne!(state % 7, truncated % 7);
+    }
+
+    #[test]
+    fn no_restart_budget_is_ever_exceeded() {
+        let mixed = json!([
+            {"id": "h", "quantity": 2, "tags": ["hz"],
+             "dimensions": {"length": "10", "width": "10", "height": "10"}},
+            {"id": "p", "quantity": 2,
+             "dimensions": {"length": "7", "width": "7", "height": "7"}}
+        ]);
+        // One item type that the lattice cannot finish: the grid and the orders both run.
+        let overflow = json!([{"id": "a", "quantity": 9,
+                               "dimensions": {"length": "20", "width": "20", "height": "20"}}]);
+        let grouped = json!([
+            {"id": "g", "quantity": 2, "group": "set",
+             "dimensions": {"length": "10", "width": "10", "height": "10"}},
+            {"id": "p", "quantity": 3,
+             "dimensions": {"length": "7", "width": "7", "height": "7"}}
+        ]);
+        let container = json!([{"id": "box", "quantity": 1,
+                                "inner_dimensions": {"length": "40", "width": "40", "height": "40"}}]);
+        let settings = [
+            json!({"solver_profile": "fast"}),
+            json!({"solver_profile": "balanced"}),
+            json!({"solver_profile": "quality"}),
+            json!({"solver_profile": "exact_small"}),
+            json!({"solver_profile": "quality", "container_plan_beam_width": 2}),
+            json!({"solver_profile": "quality", "objective": "lowest_cost"}),
+            json!({"solver_profile": "balanced",
+                   "solvers": ["maximal_spaces", "layer", "homogeneous_blocks"]}),
+        ];
+        for items in [&mixed, &overflow, &grouped] {
+            for setting in &settings {
+                for restarts in 1..=12 {
+                    let mut configuration = setting.clone();
+                    configuration["effort_budget"] = json!({"max_restarts": restarts});
+                    let result = solve(configuration, items.clone(), container.clone());
+                    let started = result["termination"]["starts"]
+                        .as_array()
+                        .expect("start records")
+                        .iter()
+                        .filter(|start| start["started"] == json!(true))
+                        .count();
+                    assert!(
+                        (1..=restarts).contains(&started),
+                        "{setting} max_restarts={restarts} {items}: {started} runs"
+                    );
+                    assert_eq!(result["termination"]["code"], "complete", "{setting}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_restart_is_the_profiles_first_run() {
+        let items = json!([
+            {"id": "h", "quantity": 2,
+             "dimensions": {"length": "10", "width": "10", "height": "10"}},
+            {"id": "p", "quantity": 2,
+             "dimensions": {"length": "7", "width": "7", "height": "7"}}
+        ]);
+        let container = json!([{"id": "box",
+                                "inner_dimensions": {"length": "40", "width": "40", "height": "40"}}]);
+        for (profile, solver) in [
+            ("balanced", "extreme_points"),
+            ("quality", "extreme_points"),
+            ("exact_small", "exact_small"),
+        ] {
+            let configuration =
+                json!({"solver_profile": profile, "effort_budget": {"max_restarts": 1}});
+            let result = solve(configuration, items.clone(), container.clone());
+            assert_eq!(start_solvers(&result), [solver], "{profile}");
+            assert_eq!(result["complete"], json!(true), "{profile}");
+        }
     }
 
     #[test]

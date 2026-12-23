@@ -4,6 +4,25 @@ What changed in `packvium` on crates.io, release by release. The format follows
 [Keep a Changelog](https://keepachangelog.com/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.1]
+
+Fixes found in 1.14.0 and earlier code. No API change.
+
+### Fixed
+
+- Loads of one item type use fewer or cheaper boxes where a regular lattice leaves room.
+- An item turned no taller than its `nesting_height` no longer crashes the solver.
+- Under `lowest_cost` the block solver builds two plans and keeps the cheaper.
+- A group with a fixed member left partly packed is marked.
+- `effort_budget.max_restarts` is a limit again.
+
+### Changed
+
+- The result validator also reports `gross_weight_mismatch` and `duplicate_container_id`.
+- Axles that are not one front and one rear axle inside the container are refused.
+- An outer size smaller than the inner one, and a fraction written as a JSON number inside a
+  measure, are refused.
+
 ## [1.14.0]
 
 Numeric guards, exact number reading, and cheaper `lowest_cost` answers.

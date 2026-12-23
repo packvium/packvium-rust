@@ -70,6 +70,21 @@ fn inventory() -> Vec<(String, String)> {
 }
 
 #[test]
+fn an_item_too_large_only_with_its_clearance_is_not_rotation_restricted() {
+    let mut item = cube("a", 1, "10", json!({ "allowed_rotations": ["LWH"] }));
+    item["dimensions"]["length"] = json!("8");
+    let result = solve(
+        json!([item]),
+        json!([container("box", ["10", "10", "10"], json!({}))]),
+        json!({ "clearance": "1" }),
+    );
+    assert_eq!(
+        reasons(&result),
+        [("no_compatible_container_dimensions".into(), "proven".into())]
+    );
+}
+
+#[test]
 fn a_limit_a_fresh_container_would_lift_is_the_inventory() {
     let grams = |value: &str| json!({ "value": value, "unit": "g" });
     let cases = [

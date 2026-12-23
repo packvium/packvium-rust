@@ -148,6 +148,19 @@ impl Json {
         }
     }
 
+    /// An integer request field judged by value, as every engine admits it: `2.0` is `2`, and
+    /// a fraction, text or boolean is refused. `None` when absent or null.
+    pub(crate) fn integer_field(&self, key: &str) -> Res<Option<i128>> {
+        match self.get_null(key)? {
+            Json::Null => Ok(None),
+            Json::Int(value) => Ok(Some(*value)),
+            Json::Float(value) if value.fract() == 0.0 && value.abs() < 1.0e38 => {
+                Ok(Some(*value as i128))
+            }
+            _ => Err(MalformedResult::shape(format!("{key} must be an integer"))),
+        }
+    }
+
     /// `isinstance(value, int)`, which a boolean satisfies.
     pub(crate) fn py_int_instance(&self) -> Option<i128> {
         match self {
