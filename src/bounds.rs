@@ -216,6 +216,18 @@ fn objective_order(objective: &str) -> Option<[Key; 5]> {
     }
 }
 
+/// Whether `score` meets `bound`, both in `objective`'s score order, on every position that
+/// decides what is shipped and what it costs. Unused volume and stack height only rank
+/// packings equal on the rest, and no search runs for those alone. O(1).
+pub(crate) fn attains_before_geometry(objective: &str, score: &[i128], bound: &[i128]) -> bool {
+    objective_order(objective).is_some_and(|order| {
+        order
+            .iter()
+            .zip(score.iter().zip(bound))
+            .all(|(key, (achieved, least))| matches!(key, Key::Bound(3 | 4)) || achieved <= least)
+    })
+}
+
 /// Why one objective's bound is not stated: a declared ceiling, or a billed objective whose
 /// inventory cannot carry, at any price it lists, a packing that attains `L0`. No
 /// answer is compared against a bound then, so none is stated.

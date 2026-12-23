@@ -324,23 +324,19 @@ fn check_policy_citation(
         return Ok(());
     }
     let details = unpacked.get_null("details")?;
-    let cited = if details.truthy() {
+    let details = if details.truthy() {
         details
             .list("details")?
             .iter()
-            .map(|detail| detail.text("details").map(str::to_owned))
+            .map(|detail| detail.text("details"))
             .collect::<Res<Vec<_>>>()?
-            .join(" ")
     } else {
-        String::new()
+        Vec::new()
     };
     let mut named = false;
     for rule in blocking {
-        if cited.contains(&format!(
-            "{}@{}",
-            py_str(rule.at("id")?),
-            py_str(rule.at("version")?)
-        )) {
+        let citation = format!("{}@{}", py_str(rule.at("id")?), py_str(rule.at("version")?));
+        if details.iter().any(|detail| cites(detail, &citation)) {
             named = true;
             break;
         }
@@ -350,11 +346,19 @@ fn check_policy_citation(
             "invalid_proven_reason",
             format!(
                 "{item_id}: cites {}, which names no rule that actually blocks it",
-                str_repr(&cited)
+                str_repr(&details.join(" "))
             ),
         ));
     }
     Ok(())
+}
+
+/// Whether a `policy_rule` detail names the rule. The engines write `<id>@<version>: <why>`,
+/// and only the whole citation counts: `not-cold@1` and `cold@12` do not name `cold@1`.
+fn cites(detail: &str, citation: &str) -> bool {
+    detail
+        .strip_prefix(citation)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
 /// `value in tags` for a frozenset of strings; an unhashable value is Python's `TypeError`.

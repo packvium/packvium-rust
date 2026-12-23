@@ -52,3 +52,30 @@ fn same_priced_types_keep_the_one_plan_the_pieces_choose() {
     let answer = pack_json(&request("balanced", 1000)).expect("packs");
     assert_eq!(container_types(&answer), ["dear"]);
 }
+
+#[test]
+fn a_cheaper_plan_a_budget_leaves_unfinished_is_never_dropped_in_silence() {
+    for (profile, solver, budgets) in [
+        ("fast", "extreme_points", 8..200),
+        ("exact_small", "exact_small", 1..800),
+    ] {
+        let mut request: Value = serde_json::from_str(&request(profile, 100)).expect("a request");
+        request["configuration"]["solvers"] = json!([solver]);
+        request["configuration"]["exact_item_limit"] = json!(8);
+        let mut found = [false; 2];
+        for budget in budgets {
+            request["configuration"]["effort_budget"] =
+                json!({ "max_candidates_evaluated": budget });
+            let answer = pack_json(&request.to_string()).expect("packs");
+            let result: Value = serde_json::from_str(&answer).expect("a result document");
+            let cheapest = result["unpacked_items"] == json!([])
+                && container_types(&answer) == ["cheap", "cheap"];
+            assert!(
+                cheapest || result["termination"]["any_start_truncated"] == json!(true),
+                "{solver} max_candidates_evaluated={budget}"
+            );
+            found[usize::from(cheapest)] = true;
+        }
+        assert_eq!(found, [true, true], "{solver}");
+    }
+}

@@ -240,6 +240,7 @@ fn validate(request: &Json, result: &Json) -> Res<Vec<Issue>> {
     check_container_counts(&validated, configuration, &containers, &mut issues)?;
 
     objective::check_fixed_placements(request, &validated, unit, &mut issues)?;
+    container::check_container_ids(&validated, &mut issues)?;
     placement_ids::check_placement_ids(result, &mut issues)?;
     objective::check_groups(request, &validated, &mut issues)?;
     objective::check_solver_selection(request, &validated, &mut issues)?;
@@ -319,6 +320,8 @@ fn check_containers(
         )?;
         if spec.made_to_measure.is_some() {
             fabricated.insert(packed.at("id")?, spec.clone())?;
+        } else {
+            container::check_gross_weight(packed, &spec, items, issues)?;
         }
         container::check_container(packed, &spec, items, clearance, global_support, issues)?;
         policy::check(packed, &spec, items, policy_rules, issues)?;
@@ -358,9 +361,7 @@ fn check_container_counts(
             ));
         }
     }
-    if let Some(limit) = configuration
-        .get_null("max_containers")?
-        .opt_int("max_containers")?
+    if let Some(limit) = configuration.integer_field("max_containers")?
         && opened.len() as i128 > limit
     {
         issues.push(Issue::new(

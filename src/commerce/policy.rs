@@ -106,9 +106,38 @@ pub struct Predicate {
     pub value: Value,
 }
 
+/// An `in` or `not_in` predicate whose value holds nothing to look in. Raised only once the
+/// rule is reached: an answer there would let `not_in 5` allow anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnsupportedPredicate;
+
+impl std::fmt::Display for UnsupportedPredicate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an in/not_in predicate needs a list, object or string value")
+    }
+}
+
+impl std::error::Error for UnsupportedPredicate {}
+
 impl Predicate {
+    /// `try_matches`, with a predicate that cannot be answered matching nothing.
     pub fn matches(&self, context: &serde_json::Map<String, Value>) -> bool {
-        match self.operator {
+        self.try_matches(context).unwrap_or(false)
+    }
+
+    pub(crate) fn try_matches(
+        &self,
+        context: &serde_json::Map<String, Value>,
+    ) -> Result<bool, UnsupportedPredicate> {
+        let membership = matches!(self.operator, PolicyOperator::In | PolicyOperator::NotIn);
+        let container = matches!(
+            self.value,
+            Value::Array(_) | Value::Object(_) | Value::String(_)
+        );
+        if membership && !container && context.contains_key(&self.field) {
+            return Err(UnsupportedPredicate);
+        }
+        Ok(match self.operator {
             PolicyOperator::Exists => context.contains_key(&self.field),
             PolicyOperator::Absent => !context.contains_key(&self.field),
             _ => match context.get(&self.field) {
@@ -121,7 +150,7 @@ impl Predicate {
                     PolicyOperator::Exists | PolicyOperator::Absent => unreachable!(),
                 },
             },
-        }
+        })
     }
 }
 
@@ -178,9 +207,19 @@ pub struct Rule {
 
 impl Rule {
     pub fn matches(&self, context: &serde_json::Map<String, Value>) -> bool {
-        self.predicates
-            .iter()
-            .all(|predicate| predicate.matches(context))
+        self.try_matches(context).unwrap_or(false)
+    }
+
+    pub(crate) fn try_matches(
+        &self,
+        context: &serde_json::Map<String, Value>,
+    ) -> Result<bool, UnsupportedPredicate> {
+        for predicate in &self.predicates {
+            if !predicate.try_matches(context)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -278,15 +317,28 @@ impl PolicyRegistry {
             .collect()
     }
 
-    /// One deterministic decision for `scope`/`context` as of `as_of`.
+    /// One deterministic decision for `scope`/`context` as of `as_of`, denying as
+    /// [`decide`] does where a rule cannot be answered.
     pub fn evaluate(
         &self,
         scope: PolicyScope,
         context: &serde_json::Map<String, Value>,
         as_of: i64,
     ) -> Decision {
-        let effective: Vec<&Rule> = self
-            .histories
+        decide(&self.effective(as_of), scope, context)
+    }
+
+    pub(crate) fn try_evaluate(
+        &self,
+        scope: PolicyScope,
+        context: &serde_json::Map<String, Value>,
+        as_of: i64,
+    ) -> Result<Decision, UnsupportedPredicate> {
+        try_decide(&self.effective(as_of), scope, context)
+    }
+
+    fn effective(&self, as_of: i64) -> Vec<&Rule> {
+        self.histories
             .values()
             .filter_map(|history| {
                 history
@@ -294,21 +346,37 @@ impl PolicyRegistry {
                     .filter(|rule| rule.effective_at <= as_of)
                     .max_by_key(|rule| (rule.effective_at, rule.version))
             })
-            .collect();
-        decide(&effective, scope, context)
+            .collect()
     }
 }
 
-/// Evaluate an already-resolved immutable rule set.
+/// Evaluate an already-resolved immutable rule set, denying without a citation where a
+/// reached rule cannot be answered; `try_decide` says why.
 pub fn decide(
     rules: &[&Rule],
     scope: PolicyScope,
     context: &serde_json::Map<String, Value>,
 ) -> Decision {
-    let (rejects, allows): (Vec<&Rule>, Vec<&Rule>) = rules
-        .iter()
-        .copied()
-        .filter(|rule| rule.scope == scope && rule.matches(context))
+    try_decide(rules, scope, context).unwrap_or(Decision {
+        scope,
+        allowed: false,
+        citation: None,
+    })
+}
+
+pub(crate) fn try_decide(
+    rules: &[&Rule],
+    scope: PolicyScope,
+    context: &serde_json::Map<String, Value>,
+) -> Result<Decision, UnsupportedPredicate> {
+    let mut matched = Vec::new();
+    for &rule in rules {
+        if rule.scope == scope && rule.try_matches(context)? {
+            matched.push(rule);
+        }
+    }
+    let (rejects, allows): (Vec<&Rule>, Vec<&Rule>) = matched
+        .into_iter()
         .partition(|rule| rule.action == PolicyAction::Reject);
     // Deny takes precedence: an explicit REJECT always outranks an ALLOW for the same
     // context, so one permissive rule can never quietly override a more specific denial.
@@ -320,7 +388,7 @@ pub fn decide(
             .then_with(|| left.rule_id.cmp(&right.rule_id))
     });
 
-    match winner {
+    Ok(match winner {
         None => Decision {
             scope,
             allowed: true,
@@ -337,5 +405,29 @@ pub fn decide(
                 reason: rule.reason.clone(),
             }),
         },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_predicate_that_cannot_be_answered_is_an_error_only_once_its_field_is_present() {
+        let mut present = serde_json::Map::new();
+        present.insert("f".to_owned(), json!("x"));
+        let predicate = Predicate {
+            scope: PolicyScope::Carrier,
+            field: "f".to_owned(),
+            operator: PolicyOperator::NotIn,
+            value: json!(5),
+        };
+        assert_eq!(predicate.try_matches(&present), Err(UnsupportedPredicate));
+        assert_eq!(predicate.try_matches(&serde_json::Map::new()), Ok(false));
+        assert_eq!(
+            UnsupportedPredicate.to_string(),
+            "an in/not_in predicate needs a list, object or string value"
+        );
     }
 }

@@ -8,7 +8,9 @@
 //! down and then prices against it.
 
 use packvium_core::commerce::catalog::{CatalogRegistry, Snapshot};
-use packvium_core::commerce::policy::{PolicyAction, PolicyOperator, Predicate, Rule, decide};
+use packvium_core::commerce::policy::{
+    PolicyAction, PolicyOperator, PolicyRegistry, Predicate, Rule, decide,
+};
 use packvium_core::commerce::rating::AccessorialCharge;
 use packvium_core::commerce::{
     PolicyScope, catalog_version_info_json, evaluate_policy_json, quote_json,
@@ -1041,4 +1043,32 @@ fn a_total_above_the_ceiling_refuses_the_quote_though_every_component_is_inside(
         ceiling_quote(6_000_000_000_000_000, 600, json!([]), 1000, 1),
         Err(above_ceiling("9600000000000000"))
     );
+}
+
+#[test]
+fn a_membership_predicate_with_nothing_to_look_in_denies_rather_than_allows() {
+    let present = context(&[("f", json!("x"))]);
+    for value in [json!(5), json!(true), json!(null)] {
+        let unanswerable = predicate(PolicyOperator::NotIn, value.clone());
+        assert!(!unanswerable.matches(&present), "{value}");
+
+        let rule = Rule {
+            rule_id: "r".to_owned(),
+            version: 1,
+            scope: PolicyScope::Carrier,
+            action: PolicyAction::Reject,
+            predicates: vec![unanswerable],
+            priority: 0,
+            effective_at: 0,
+            reason: String::new(),
+        };
+        assert!(!rule.matches(&present), "{value}");
+        let decision = decide(&[&rule], PolicyScope::Carrier, &present);
+        assert!(!decision.allowed && decision.citation.is_none(), "{value}");
+
+        let mut registry = PolicyRegistry::new();
+        registry.publish(rule);
+        let decision = registry.evaluate(PolicyScope::Carrier, &present, 0);
+        assert!(!decision.allowed && decision.citation.is_none(), "{value}");
+    }
 }

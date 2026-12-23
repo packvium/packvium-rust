@@ -407,6 +407,17 @@ fn a_policy_whose_rules_are_not_a_list_declares_no_rule() {
 }
 
 #[test]
+fn a_rejection_that_cites_nothing_names_no_rule() {
+    let cold_chain = rule(json!({"version": 1, "effective_at": 0, "priority": 10}));
+    let (mut request, result) = policy_scene(json!({"as_of": 0, "rules": [cold_chain]}));
+    request["containers"][0]["tags"] = json!([]);
+    assert_eq!(
+        issue_detail(&request, &result, "invalid_proven_reason"),
+        ["a#3: cites '', which names no rule that actually blocks it"]
+    );
+}
+
+#[test]
 /// Skipped rather than refused, as the rule an engine would refuse.
 fn a_rule_whose_applies_to_is_not_an_object_is_skipped() {
     let (request, result) =
@@ -441,6 +452,102 @@ fn a_proven_reason_for_an_undeclared_type_is_not_second_guessed() {
         issue_detail(&request, &result, "invalid_proven_reason"),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn only_a_whole_citation_names_the_blocking_rule() {
+    let (mut request, mut result) = policy_scene(json!({"as_of": 0,
+        "rules": [rule(json!({"version": 1, "effective_at": 0, "priority": 0}))]}));
+    request["containers"][0]["tags"] = json!([]);
+    for detail in ["cold-chain@1", "cold-chain@1: needs a cold container"] {
+        result["unpacked_items"][0]["details"] = json!([detail]);
+        assert_eq!(
+            issue_detail(&request, &result, "invalid_proven_reason"),
+            Vec::<String>::new(),
+            "{detail}"
+        );
+    }
+    for detail in ["not-cold-chain@1: other id", "cold-chain@12: other version"] {
+        result["unpacked_items"][0]["details"] = json!([detail]);
+        assert_eq!(
+            issue_detail(&request, &result, "invalid_proven_reason"),
+            [format!(
+                "a#3: cites '{detail}', which names no rule that actually blocks it"
+            )]
+        );
+    }
+}
+
+// --- container facts ------------------------------------------------------------------------
+
+#[test]
+fn a_reported_gross_weight_is_the_tare_plus_the_payload() {
+    let mut request = request();
+    request["containers"][0]["tare_weight"] = json!("300");
+    let mut result = packed(&request);
+    assert!(codes(&request, &result).is_empty());
+    let ticks = result["containers"][0]["gross_weight"]["ticks"]
+        .as_i64()
+        .unwrap();
+    result["containers"][0]["gross_weight"]["ticks"] = json!(ticks - 1);
+    assert_eq!(
+        issue_detail(&request, &result, "gross_weight_mismatch"),
+        [format!("box#1: reported {}, computed {ticks}", ticks - 1)]
+    );
+    result["containers"][0]["gross_weight"] = json!(ticks);
+    assert_eq!(refusal(&request, &result).kind, RefusalKind::Shape);
+}
+
+#[test]
+fn two_containers_sharing_an_id_are_reported_once_per_repeat() {
+    let mut request = request();
+    request["items"][0]["quantity"] = json!(4);
+    let mut result = packed(&request);
+    assert!(codes(&request, &result).is_empty());
+    let id = result["containers"][0]["id"].clone();
+    result["containers"][1]["id"] = id;
+    assert_eq!(
+        issue_detail(&request, &result, "duplicate_container_id"),
+        ["box#1"]
+    );
+}
+
+#[test]
+fn a_whole_float_integer_field_of_the_request_is_that_integer() {
+    let plain = request();
+    let result = packed(&plain);
+    let mut floated = plain.clone();
+    floated["items"][0]["quantity"] = json!(2.0);
+    floated["items"][0]["max_stacked_items"] = json!(4.0);
+    floated["containers"][0]["quantity"] = json!(1.0);
+    floated["containers"][0]["max_items"] = json!(2.0);
+    floated["containers"][0]["cost_minor"] = json!(0.0);
+    floated["configuration"] = json!({"max_containers": 1.0});
+    assert!(codes(&floated, &result).is_empty());
+    for wrong in [json!(1.5), json!("2"), json!(true)] {
+        let mut broken = plain.clone();
+        broken["items"][0]["quantity"] = wrong;
+        assert_eq!(refusal(&broken, &result).kind, RefusalKind::Shape);
+    }
+}
+
+#[test]
+fn an_optional_request_field_stated_as_null_is_absent_to_the_validator() {
+    let mut axled = request();
+    axled["policy"] = Value::Null;
+    axled["containers"][0]["axles"] =
+        json!([{"position": "0", "max_load": null}, {"position": "20"}]);
+    let mut made = request();
+    made["containers"][0]["made_to_measure"] = json!({
+        "minimum": {"length": "20", "width": "10", "height": "10"},
+        "increment": {"length": "10", "width": "10", "height": "10"},
+        "tare_per_square_metre": null});
+    made["policy"] = json!({"as_of": 0, "shipment": null, "rules": [{
+        "id": "cold", "version": 1, "effective_at": 0, "priority": 0, "applies_to": null,
+        "separate_tags": {"tag": "a", "from_tag": "b"}}]});
+    for nulled in [axled, made] {
+        assert!(codes(&nulled, &packed(&nulled)).is_empty(), "{nulled}");
+    }
 }
 
 // --- effort and status facts ----------------------------------------------------------------

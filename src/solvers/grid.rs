@@ -28,6 +28,7 @@ type GridChoice = (
     i64,
     i64,
     usize,
+    i64,
 );
 
 /// How good opening this container type would be, in the objective's own key order
@@ -38,10 +39,9 @@ fn grid_selection_key(
     best: &GridChoice,
     remaining: usize,
     item: &Item,
-    nesting: i64,
     config: &PackingConfig,
 ) -> Vec<i128> {
-    let (_, _, physical, envelope, nx, ny, _, capacity) = best;
+    let (_, _, physical, envelope, nx, ny, _, capacity, sink) = best;
     let count = (*capacity).min(remaining);
     let inner = container.inner_dimensions;
     let volume = inner.volume();
@@ -54,7 +54,7 @@ fn grid_selection_key(
     let top = if layers == 0 {
         0
     } else {
-        column_layer_z(layers as i64 - 1, envelope.height.0, nesting) + envelope.height.0
+        column_layer_z(layers as i64 - 1, envelope.height.0, *sink) + envelope.height.0
     };
     let unused_ppm = if volume > 0 {
         (volume - used) * SCORE_SCALE / volume
@@ -179,11 +179,15 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                 };
                 let nx = container.inner_dimensions.length.0 / envelope.length.0;
                 let ny = container.inner_dimensions.width.0 / envelope.width.0;
-                let mut nz = column_layers(
-                    container.inner_dimensions.height.0,
-                    envelope.height.0,
-                    nesting,
-                );
+                // Turned on its side an item can be no taller than its nesting height, and then
+                // nothing can sink into it: that orientation stacks as a plain column.
+                let sink = if nesting < envelope.height.0 {
+                    nesting
+                } else {
+                    0
+                };
+                let mut nz =
+                    column_layers(container.inner_dimensions.height.0, envelope.height.0, sink);
                 // Every lattice edge joins two items of this one type, so the stacking-group
                 // rule holds for the whole lattice exactly when the type carries itself.
                 if item.must_be_on_floor || !item.carries_itself() {
@@ -211,8 +215,7 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                 let top = if layers == 0 {
                     0
                 } else {
-                    column_layer_z(layers as i64 - 1, envelope.height.0, nesting)
-                        + envelope.height.0
+                    column_layer_z(layers as i64 - 1, envelope.height.0, sink) + envelope.height.0
                 };
                 let key = (Reverse(useful), top, envelope.volume(), rotation.as_str());
                 let replace = match &best {
@@ -220,7 +223,9 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                     None => true,
                 };
                 if replace {
-                    best = Some((key, rotation, physical, envelope, nx, ny, nz, capacity));
+                    best = Some((
+                        key, rotation, physical, envelope, nx, ny, nz, capacity, sink,
+                    ));
                 }
             }
             let best = best?;
@@ -250,12 +255,15 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
             .filter(|(_, _, available)| *available > 0)
             .min_by_key(|(container, best, _)| {
                 (
-                    grid_selection_key(container, best, remaining, item, nesting, &request.config),
+                    grid_selection_key(container, best, remaining, item, &request.config),
                     container.id.clone(),
                 )
             });
-        let Some((container, (_, rotation, physical, envelope, nx, ny, nz, capacity), available)) =
-            choice
+        let Some((
+            container,
+            (_, rotation, physical, envelope, nx, ny, nz, capacity, sink),
+            available,
+        )) = choice
         else {
             break;
         };
@@ -264,8 +272,8 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
         if deadline.effort_stops(request, &metrics) {
             break;
         }
-        let (container, rotation, physical, envelope, nx, ny, nz, capacity) = (
-            *container, *rotation, *physical, *envelope, *nx, *ny, *nz, *capacity,
+        let (container, rotation, physical, envelope, nx, ny, nz, capacity, sink) = (
+            *container, *rotation, *physical, *envelope, *nx, *ny, *nz, *capacity, *sink,
         );
         *available -= 1;
         {
@@ -364,7 +372,7 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                         let origin = Point {
                             x: x * envelope.length.0,
                             y: y * envelope.width.0,
-                            z: column_layer_z(z, envelope.height.0, nesting),
+                            z: column_layer_z(z, envelope.height.0, sink),
                         };
                         placements.push(Placement {
                             instance,

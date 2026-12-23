@@ -350,7 +350,7 @@ fn a_failing_level_aborts_the_run_instead_of_returning_a_partial_result() {
     assert!(
         error
             .to_string()
-            .contains("items and containers are required"),
+            .contains("at least one container is required"),
         "the level's own error must survive, not be flattened into a generic one: {error}"
     );
 }
@@ -1044,7 +1044,7 @@ fn a_solver_error_propagates_instead_of_falling_through_to_the_portfolio() {
     assert!(
         error
             .to_string()
-            .contains("items and containers are required"),
+            .contains("at least one container is required"),
         "{error}"
     );
 }

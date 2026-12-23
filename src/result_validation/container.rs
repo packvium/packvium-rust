@@ -12,6 +12,7 @@ use super::stacking::{
     entries, occupied_volume, placed_hull, propagate_load, support_graph, valid_nesting,
 };
 use super::{Issue, Label, MalformedResult};
+use std::collections::HashSet;
 
 /// Ratios in the objective vector and the reserve are carried as parts per million.
 pub(crate) const SCORE_SCALE: i128 = 1_000_000;
@@ -422,6 +423,47 @@ pub(crate) fn check_made_to_measure(
         tare_weight: tare,
         ..spec.clone()
     })
+}
+
+/// A reported `gross_weight` is the container's tare plus what it holds. The billed weight of
+/// the shipping objectives is read from it, so a wrong one would carry a wrong score.
+pub(crate) fn check_gross_weight(
+    packed: &Json,
+    spec: &ContainerSpec,
+    items: &Ordered<ItemSpec>,
+    issues: &mut Vec<Issue>,
+) -> Res<()> {
+    let reported = packed.get_null("gross_weight")?;
+    if reported.is_null() {
+        return Ok(());
+    }
+    let reported = reported.get_null("ticks")?;
+    let computed = add(spec.tare_weight, payload_of(packed, items)?)?;
+    if !reported.eq_int(computed) {
+        issues.push(Issue::new(
+            "gross_weight_mismatch",
+            format!(
+                "{}: reported {}, computed {computed}",
+                py_str(packed.at("id")?),
+                py_str(reported)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// No two containers carry one id: a group split over two of them would read as together. One
+/// that states none is judged as before, by the ids of its placements.
+pub(crate) fn check_container_ids(result: &Json, issues: &mut Vec<Issue>) -> Res<()> {
+    let mut seen = HashSet::new();
+    for container in result.at("containers")?.list("result.containers")? {
+        if let Json::Str(id) = container.get_null("id")?
+            && !seen.insert(id)
+        {
+            issues.push(Issue::new("duplicate_container_id", id.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// The summed weight of every placement whose type the request declares.

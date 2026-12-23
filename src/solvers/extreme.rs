@@ -1067,11 +1067,6 @@ pub(crate) fn pack_order_ranked(
 /// (docs/ALGORITHMS-AND-COMPLEXITY.md): at most `min(n, max_containers)` rounds of `c` trials.
 /// `fill` is the solver's own single-container search; `stops_round` lets a solver that guards
 /// its effort budget per trial end a round early without the other solvers paying for it.
-///
-/// Under `lowest_cost` the plan is built twice, ranking rounds by pieces seated and then by
-/// projected cost, and the cheaper kept: on 73 conformance requests each rule
-/// lost to the other somewhere, so keeping the better is never worse. That doubles the
-/// rounds for this objective only, and only when the second plan could cost less.
 pub(crate) fn fill_container_rounds<F>(
     request: &PackingRequest,
     deadline: &Deadline,
@@ -1087,43 +1082,51 @@ pub(crate) fn fill_container_rounds<F>(
         &mut SolverMetrics,
     ) -> (ContainerState, Vec<ItemInstance>),
 {
-    if request.config.objective != "lowest_cost" {
-        greedy_rounds(
-            request,
-            deadline,
-            metrics,
-            opened,
-            &stops_round,
-            &mut fill,
-            false,
-        );
-        return;
-    }
-    let start = opened.clone();
-    greedy_rounds(
+    keep_cheaper_plan(
         request,
         deadline,
         metrics,
         opened,
-        &stops_round,
-        &mut fill,
-        false,
+        |metrics, plan, projected_cost| {
+            greedy_rounds(
+                request,
+                deadline,
+                metrics,
+                plan,
+                &stops_round,
+                &mut fill,
+                projected_cost,
+            )
+        },
     );
+}
+
+/// Builds the container plan `rounds` makes. Under `lowest_cost` it is built twice, ranking
+/// rounds by pieces seated and then by projected cost, and the cheaper kept, the first on a
+/// tie: on 73 conformance requests each rule lost to the other somewhere, so
+/// keeping the better is never worse. That doubles the rounds for this objective only, and
+/// only when the second plan could cost less. A limit that cuts the second plan keeps the
+/// first and leaves the start marked as cut by it.
+pub(super) fn keep_cheaper_plan(
+    request: &PackingRequest,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+    opened: &mut OpenedContainers,
+    mut rounds: impl FnMut(&mut SolverMetrics, &mut OpenedContainers, bool),
+) {
+    if request.config.objective != "lowest_cost" {
+        rounds(metrics, opened, false);
+        return;
+    }
+    let start = opened.clone();
+    rounds(metrics, opened, false);
     let stopped =
         |metrics: &SolverMetrics| deadline.expired() || deadline.effort_stops(request, metrics);
     if stopped(metrics) || !projected_cost_can_beat(&opened.packed, &request.containers) {
         return;
     }
     let mut projected = start;
-    greedy_rounds(
-        request,
-        deadline,
-        metrics,
-        &mut projected,
-        &stops_round,
-        &mut fill,
-        true,
-    );
+    rounds(metrics, &mut projected, true);
     if stopped(metrics) {
         return;
     }
@@ -3720,6 +3723,12 @@ fn best_beam_nodes(
 /// vector stays exactly comparable across languages.
 pub(crate) const SCORE_SCALE: i128 = 1_000_000;
 
+/// The copies of a container seating `placed` of them that `remaining` items would need.
+pub(super) fn containers_needed(remaining: usize, placed: i128) -> i128 {
+    let per_container = placed.max(1);
+    (remaining as i128 + per_container - 1) / per_container
+}
+
 /// How good opening this container type would be, ranked the way the finished result
 /// will be ranked.
 ///
@@ -3751,8 +3760,7 @@ pub(super) fn container_selection_key(
     // choice's contribution to `container_count`. Zero-placed trials never reach here.
     // Written out rather than via `div_ceil`, which is still unstable for `i128`. Both
     // operands are positive here, so the usual round-up form is exact.
-    let per_container = placed.max(1);
-    let containers_needed = (remaining_before as i128 + per_container - 1) / per_container;
+    let containers_needed = containers_needed(remaining_before, placed);
     let cost = container.cost_minor as i128;
     let top = packed.max_z_ticks();
     let unused_ppm = if volume > 0 {
