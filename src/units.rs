@@ -253,6 +253,17 @@ enum Written<'a> {
 /// Past this many fractional digits a decimal is refused, the cap the reference shares with PHP.
 const MAX_FRACTIONAL_DIGITS: usize = 18;
 
+/// Past this many significant digits a whole number is far above every admitted maximum, so its
+/// exact value cannot change the verdict.
+const SIGNIFICANT_DIGITS: usize = 64;
+
+/// The longest side of a fraction read exactly: what Python's `int` converts.
+const MAX_FRACTION_DIGITS: usize = 4_300;
+
+/// Sides whose lengths differ by more digits than this name a value past every maximum, or one
+/// that rounds to no tick, in every unit: the largest multiplier has ten digits.
+const DECISIVE_DIGIT_GAP: usize = 40;
+
 /// The whitespace of the reference's `\s` over ASCII text (space, tab, newline, return, form feed, vertical tab).
 fn is_written_space(character: char) -> bool {
     matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
@@ -344,26 +355,53 @@ fn exact_fraction(text: &str) -> Option<(bool, Vec<u8>, Vec<u8>)> {
             negative,
             numerator,
             denominator,
-        } => (negative, digits(numerator)?, digits(denominator)?),
+        } => {
+            let (numerator, denominator) = fraction_sides(numerator, denominator)?;
+            (negative, numerator, denominator)
+        }
         Written::Mixed {
             negative,
             whole,
             numerator,
             denominator,
         } => {
-            let denominator = digits(denominator)?;
-            let whole = digits_mul(&digits(whole)?, &denominator);
-            (
-                negative,
-                digits_add(&whole, &digits(numerator)?),
-                denominator,
-            )
+            let (numerator, denominator) = fraction_sides(numerator, denominator)?;
+            let whole = digits_mul(&saturated(digits(whole)?), &denominator);
+            (negative, digits_add(&whole, &numerator), denominator)
         }
     };
     if denominator.is_empty() {
         return None;
     }
     Some((negative && !numerator.is_empty(), numerator, denominator))
+}
+
+/// The two sides of a written fraction, whose quotient is the value's own, or `None` past
+/// `MAX_FRACTION_DIGITS`. O(length) but for the sides read exactly, which are bounded.
+fn fraction_sides(numerator: &str, denominator: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (numerator, denominator) = (digits(numerator)?, digits(denominator)?);
+    let longer = numerator.len().max(denominator.len());
+    if numerator.is_empty() || denominator.is_empty() || longer <= SIGNIFICANT_DIGITS {
+        return Some((numerator, denominator));
+    }
+    if numerator.len().abs_diff(denominator.len()) > DECISIVE_DIGIT_GAP {
+        return Some(if numerator.len() > denominator.len() {
+            (saturated(numerator), vec![1])
+        } else {
+            (vec![1], saturated(denominator))
+        });
+    }
+    (longer <= MAX_FRACTION_DIGITS).then_some((numerator, denominator))
+}
+
+/// `digits`, or `10^SIGNIFICANT_DIGITS` for a longer number.
+fn saturated(digits: Vec<u8>) -> Vec<u8> {
+    if digits.len() <= SIGNIFICANT_DIGITS {
+        return digits;
+    }
+    let mut power = vec![0; SIGNIFICANT_DIGITS];
+    power.push(1);
+    power
 }
 
 fn digits(text: &str) -> Option<Vec<u8>> {
@@ -683,6 +721,42 @@ mod tests {
             overflowed_measure(&object, "mm", MeasureKind::Length, CEILING),
             Overflowed::Beyond
         );
+    }
+
+    #[test]
+    fn a_fraction_with_long_sides_is_read_as_its_value() {
+        let zeros = |digits: &str, count: usize| format!("{digits}{}", "0".repeat(count));
+        let read = |text: String| measure_ticks(&Value::String(text), "mm", MeasureKind::Length);
+        for (text, ticks) in [
+            (format!("{}/{}", zeros("2", 63), zeros("1", 63)), 32_000),
+            (format!("{}/{}", zeros("5", 64), zeros("1", 64)), 80_000),
+            (format!("{}/{}", zeros("2", 70), zeros("1", 70)), 32_000),
+            (
+                format!("{}/{} ticks", zeros("5", 64), zeros("1", 60)),
+                50_000,
+            ),
+            (format!("{}/{}", zeros("9", 59), zeros("9", 64)), 0),
+            (format!("1 {}/{}", zeros("1", 70), zeros("2", 70)), 24_000),
+            (format!("{}/{} ticks", zeros("15", 70), zeros("1", 71)), 2),
+            (format!("{}/{}", zeros("2", 4299), zeros("1", 4299)), 32_000),
+            (format!("1/{}", zeros("1", 5000)), 0),
+            (format!("0/{}", zeros("1", 5000)), 0),
+        ] {
+            assert_eq!(read(text).unwrap(), ticks);
+        }
+        for whole in ["", "1 "] {
+            let text = format!("{whole}{}/{}", zeros("1", 4300), zeros("2", 4300));
+            assert!(read(text.clone()).is_err());
+            assert_eq!(overflowed(&text), Overflowed::Unreadable);
+        }
+        // Long sides far apart in length are decided without a division, and a long whole part
+        // before a fraction is past every maximum.
+        for text in [
+            format!("{}/{}", zeros("1", 200_000), zeros("1", 100_000)),
+            format!("{} 1/3", zeros("1", 200_000)),
+        ] {
+            assert_eq!(overflowed(&text), Overflowed::Beyond);
+        }
     }
 
     #[test]

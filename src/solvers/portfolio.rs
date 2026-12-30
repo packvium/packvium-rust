@@ -1,9 +1,11 @@
 use super::extreme::{
     CandidateRanking, explain_unfit, pack_order_ranked, ranks_by_volume, score_solution,
 };
+use super::finishing::finished_order;
 use super::{
-    pack_block_start, pack_exact_one, pack_homogeneous_blocks, pack_layer_order,
-    pack_maximal_order, pack_order, supports_block_start, try_grid, unpriceable_container,
+    pack_block_beam_start, pack_block_start, pack_exact_one, pack_homogeneous_blocks,
+    pack_layer_order, pack_maximal_order, pack_order, supports_block_start, try_grid,
+    unpriceable_container,
 };
 use crate::bounds;
 use crate::deadline::Deadline;
@@ -20,6 +22,11 @@ use std::sync::Arc;
 /// Every container a start opens walks the items still left, so 10,000 items at six a box
 /// cost seconds there; past this the lattice's own answer stands.
 const BLOCK_START_SCAN_LIMIT: usize = 2_000_000;
+
+/// Whether the portfolio also starts the block beam. Off in every build but one
+/// compiled with `RUSTFLAGS="--cfg packvium_block_beam"`: an experiment with no key in the
+/// request, because switching it on moves answers and has to land in every engine at once.
+const BLOCK_BEAM_START: bool = cfg!(packvium_block_beam);
 
 pub fn solve_portfolio(
     request: &PackingRequest,
@@ -50,6 +57,24 @@ pub(crate) fn solve_portfolio_with_deadline(
         };
         &admitted
     };
+    let best = run_portfolio(request, constraints, scorers, custom_orders, deadline)?;
+    Ok(finished_order(
+        request,
+        best,
+        constraints,
+        scorers,
+        deadline,
+    ))
+}
+
+/// Every start the profile plans, and the best answer among them.
+fn run_portfolio(
+    request: &PackingRequest,
+    constraints: &[Arc<dyn PlacementConstraint>],
+    scorers: &[Arc<dyn CandidateScorer>],
+    custom_orders: &[Arc<dyn ItemOrderStrategy>],
+    deadline: &Deadline,
+) -> PackResult<PackingResult> {
     let enabled = |name: &str| {
         request.config.solvers.is_empty()
             || request.config.solvers.iter().any(|solver| solver == name)
@@ -223,14 +248,18 @@ pub(crate) fn solve_portfolio_with_deadline(
         )
         + usize::from(!matches!(request.config.profile, SolverProfile::Fast))
         + usize::from(instances.len() <= request.config.exact_item_limit);
-    // Planned last, so it runs only where a restart budget covers every start before it.
+    // The residual start needs a restart beyond the profile's own starts.
     let residual_order = (adds_residual_start(request)
         && enabled("extreme_points")
         && own_planned_start_count + usize::from(grid_result.is_some()) < restart_limit)
         .then(|| orders.own.first().cloned())
         .flatten();
+    let planned_before_beam = own_planned_start_count + usize::from(residual_order.is_some());
+    let block_beam_start = BLOCK_BEAM_START
+        && planned_before_beam + usize::from(grid_result.is_some()) < restart_limit
+        && adds_block_beam_start(request, &instances, constraints);
     let planned_start_count =
-        (own_planned_start_count + usize::from(residual_order.is_some())).min(restart_limit);
+        (planned_before_beam + usize::from(block_beam_start)).min(restart_limit);
 
     let order_solvers = order_solvers(request, &instances);
     let order_runs = if enabled("extreme_points") || enabled("maximal_spaces") {
@@ -267,6 +296,13 @@ pub(crate) fn solve_portfolio_with_deadline(
         None
     };
     runs_left = runs_left.saturating_sub(usize::from(block_result.is_some()));
+    // Run early because it takes a fraction of a second where the orders can take the whole
+    // deadline, and only where a restart budget covers every start planned beside it.
+    let block_beam_result = (block_beam_start && !deadline.expired()).then(|| {
+        let first = orders.own.first().filter(|_| custom_orders.is_empty());
+        run_block_beam(request, &instances, built_in_generators[0], first, deadline)
+    });
+    runs_left = runs_left.saturating_sub(usize::from(block_beam_result.is_some()));
     let mut residual_result = None;
     let (mut results, replacement_results) = if enabled("extreme_points")
         || enabled("maximal_spaces")
@@ -392,10 +428,12 @@ pub(crate) fn solve_portfolio_with_deadline(
     let (replacement_winners, outranked_replacements) =
         outright_winners(replacement_results, &results);
     results.extend(replacement_winners);
-    // Like a replacement, it may improve the answer but never take a tie from the profile's
-    // own starts, so it is ranked against every other answer once they are all in.
+    // The residual start must beat the profile's starts and their replacement winners.
     let tied_residual_start =
         residual_result.and_then(|result| push_if_strictly_better(&mut results, result));
+    // The beam has the lowest priority and must beat every answer retained above.
+    let tied_block_beam_start =
+        block_beam_result.and_then(|result| push_if_strictly_better(&mut results, result));
 
     if explicit_selection {
         results.sort_by_key(|result| {
@@ -473,6 +511,7 @@ pub(crate) fn solve_portfolio_with_deadline(
         .into_iter()
         .chain(tied_block_start)
         .chain(tied_residual_start)
+        .chain(tied_block_beam_start)
         .collect();
     Ok(rank_portfolio(
         request,
@@ -597,6 +636,48 @@ fn adds_block_start(
     adds && request.config.solvers.is_empty()
         && shares_one_ordering_lead(instances, &request.config.objective)
         && supports_block_start(request, constraints)
+}
+
+/// Whether the block beam may end the portfolio where it is switched on: under the block
+/// start's conditions, for `quality` and for `balanced` under `maximum_volume`, the searches
+/// that are given time to look for a denser load. O(n) time, O(1) space.
+fn adds_block_beam_start(
+    request: &PackingRequest,
+    instances: &[ItemInstance],
+    constraints: &[Arc<dyn PlacementConstraint>],
+) -> bool {
+    let adds = match request.config.profile {
+        SolverProfile::Quality => true,
+        SolverProfile::Balanced => ranks_by_volume(&request.config),
+        SolverProfile::Fast | SolverProfile::ExactSmall => false,
+    };
+    adds && request.config.solvers.is_empty()
+        && shares_one_ordering_lead(instances, &request.config.objective)
+        && supports_block_start(request, constraints)
+}
+
+/// The block beam over the first built-in order, whose final key is the textual instance id:
+/// Python consumes copies in that order. `first` is the portfolio's own first start, reused
+/// where it is that order, without another sort. A shuffle can replace it during
+/// deduplication and permute copies within a type.
+fn run_block_beam(
+    request: &PackingRequest,
+    instances: &[ItemInstance],
+    (name, sort): OrderGenerator,
+    first: Option<&StartOrder>,
+    deadline: &Deadline,
+) -> PackingResult {
+    let mut result = match first {
+        Some((kept, order)) if !kept.starts_with("shuffle-") => {
+            pack_block_beam_start(request, order, deadline)
+        }
+        _ => {
+            let sorted = sort(instances.to_vec(), &request.config.objective);
+            pack_block_beam_start(request, &sorted, deadline)
+        }
+    };
+    result.algorithm.solver = format!("block_beam:{name}");
+    result
 }
 
 /// Whether `balanced` adds one extreme-point start ranked by the reference key.
@@ -1021,7 +1102,7 @@ type OrderGenerator = (
     fn(Vec<ItemInstance>, &str) -> Vec<ItemInstance>,
 );
 
-fn sort_volume(mut values: Vec<ItemInstance>, objective: &str) -> Vec<ItemInstance> {
+pub(super) fn sort_volume(mut values: Vec<ItemInstance>, objective: &str) -> Vec<ItemInstance> {
     values.sort_by_cached_key(|item| {
         (
             ordering_lead(item, objective),
@@ -1686,6 +1767,166 @@ mod tests {
             solvers.last().map(String::as_str),
             Some("homogeneous_blocks")
         );
+    }
+
+    #[test]
+    fn the_block_beam_is_off_and_joins_only_the_searches_for_density() {
+        assert_eq!(super::BLOCK_BEAM_START, cfg!(packvium_block_beam));
+        let joins = |configuration: Value| {
+            let payload = json!({"units": {"length": "mm"}, "configuration": configuration,
+                "items": [carton("a", 40, 30), carton("b", 50, 20)],
+                "containers": carton_box()});
+            let request = crate::api::request_from_json(&payload).expect("a valid request");
+            super::adds_block_beam_start(&request, &request.free_instances(), &[])
+        };
+        assert!(joins(json!({"solver_profile": "quality"})));
+        assert!(joins(
+            json!({"solver_profile": "balanced", "objective": "maximum_volume"})
+        ));
+        for configuration in [
+            json!({"solver_profile": "balanced"}),
+            json!({"solver_profile": "fast", "objective": "maximum_volume"}),
+            json!({"solver_profile": "quality", "minimum_support_ratio": 0.5}),
+            json!({"solver_profile": "quality", "solvers": ["extreme_points"]}),
+        ] {
+            assert!(!joins(configuration.clone()), "{configuration}");
+        }
+    }
+
+    #[test]
+    fn the_block_beam_reads_the_built_in_order_whatever_start_came_first() {
+        let payload = json!({"units": {"length": "mm"},
+            "configuration": {"solver_profile": "quality", "time_limit_ms": 60_000},
+            "items": four_similar_cartons(), "containers": carton_box()});
+        let request = crate::api::request_from_json(&payload).expect("a valid request");
+        let instances = request.free_instances();
+        let sorted = super::sort_volume(instances.clone(), &request.config.objective);
+        let mut reversed = sorted.clone();
+        reversed.reverse();
+        let kept = ("volume".into(), sorted);
+        let shuffled = ("shuffle-1".into(), reversed);
+        let [kept, shuffled, none] = [Some(&kept), Some(&shuffled), None].map(|first| {
+            super::run_block_beam(
+                &request,
+                &instances,
+                ("volume", super::sort_volume),
+                first,
+                &Deadline::new(60_000),
+            )
+        });
+        assert_eq!(kept.algorithm.solver, "block_beam:volume");
+        assert!(!kept.containers.is_empty());
+        for other in [&shuffled, &none] {
+            assert_eq!(kept.algorithm.solver, other.algorithm.solver);
+            assert_eq!(
+                format!("{:?}", kept.containers),
+                format!("{:?}", other.containers)
+            );
+        }
+    }
+
+    #[cfg(packvium_block_beam)]
+    #[test]
+    fn the_beam_uses_the_reference_copy_order_for_placements_and_leftovers() {
+        // Same winning request as packvium-python/tests/test_block_beam.py.
+        for (profile, boxes, count) in [
+            ("balanced", 1, 108),
+            ("quality", 1, 110),
+            ("quality", 2, 218),
+        ] {
+            let items = [(108, 76, 30, 40), (110, 43, 25, 33), (92, 81, 55, 39)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (length, width, height, quantity))| {
+                    json!({
+                        "id": format!("carton-{i}"), "quantity": quantity * boxes, "weight": 100,
+                        "dimensions": {"length": length, "width": width, "height": height}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let request = json!({
+                "items": items,
+                "containers": [{"id": "truck", "quantity": boxes,
+                    "inner_dimensions": {"length": 587, "width": 233, "height": 220}}],
+                "configuration": {"solver_profile": profile, "objective": "maximum_volume",
+                    "multi_start_orders": 1, "time_limit_ms": 60_000,
+                    "effort_budget": {"max_candidates_evaluated": 3000, "max_search_nodes": 20_000}}
+            });
+            let result: Value =
+                serde_json::from_str(&pack_json(&request.to_string()).unwrap()).unwrap();
+            let placed = result["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["placements"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            if boxes == 2 {
+                assert!(
+                    result["unpacked_items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|u| u["reason"] == "effort_limit")
+                );
+            }
+            assert_eq!(placed.len(), count);
+            for (i, quantity) in [40, 33, 39].into_iter().enumerate() {
+                let kind = format!("carton-{i}");
+                let copies = |piece: &&Value| piece["item_type"] == kind;
+                let placed_ids = placed
+                    .iter()
+                    .copied()
+                    .filter(copies)
+                    .map(|piece| piece["item_id"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                let mut expected = (1..=quantity * boxes).collect::<Vec<_>>();
+                expected.sort_by_cached_key(|n| n.to_string());
+                // The wire contract orders leftovers numerically after the beam chooses them.
+                expected[placed_ids.len()..].sort_unstable();
+                let mut ids = placed_ids;
+                ids.extend(
+                    result["unpacked_items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(copies)
+                        .map(|piece| piece["item_id"].as_str().unwrap()),
+                );
+                let expected = expected
+                    .into_iter()
+                    .map(|n| format!("{kind}#{n}"))
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, expected);
+            }
+            assert_eq!(result["algorithm"]["solver"], "block_beam:volume");
+        }
+    }
+
+    #[cfg(packvium_block_beam)]
+    #[test]
+    fn the_block_beam_leaves_the_last_restart_to_least_residual() {
+        let mut configuration = json!({
+            "solver_profile": "balanced",
+            "objective": "maximum_volume"
+        });
+        let run = |configuration| {
+            let result = solve(configuration, four_similar_cartons(), carton_box());
+            result["termination"]["starts"]
+                .as_array()
+                .expect("start records")
+                .iter()
+                .map(|start| start["id"].as_str().expect("start id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let full = run(configuration.clone());
+        let has_residual =
+            |starts: &[String]| starts.iter().any(|id| id.contains(":least_residual#"));
+        let has_beam = |starts: &[String]| starts.iter().any(|id| id.starts_with("block_beam"));
+        assert!(has_residual(&full) && has_beam(&full), "{full:?}");
+
+        configuration["effort_budget"] = json!({"max_restarts": full.len() - 1});
+        let limited = run(configuration);
+        assert!(has_residual(&limited) && !has_beam(&limited), "{limited:?}");
     }
 
     #[test]

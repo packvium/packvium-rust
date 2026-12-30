@@ -1,8 +1,7 @@
 //! M1, the money ceiling at admission: a rate table whose dearest landed cost -- top price or
 //! minimum charge, plus the fuel surcharge on it -- passes 2^53 - 1 is refused, whatever the
 //! objective and by whichever door the request came in: `pack_json` or `rebalance_json`.
-//! The typed `pack_request` door is pinned in `api::currency_tests`, since only the crate can
-//! build a rate table.
+//! The typed `pack_request` door is pinned in `api::currency_tests` and `constructors`.
 
 use packvium_core::{PackError, pack_json, rebalance_json};
 use serde_json::{Value, json};
