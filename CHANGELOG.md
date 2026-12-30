@@ -4,6 +4,31 @@ What changed in `packvium` on crates.io, release by release. The format follows
 [Keep a Changelog](https://keepachangelog.com/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0]
+
+The types behind public fields can be named, and budgeted orders are finished.
+
+### Added
+
+- `Axle`, `RateTable`, `LatticeSummary`, `HullShape` and `DegenerateHull` at the crate root, with
+  `RateTable::new`. `pack_request` holds typed tables and axles to the rules `pack_json` applies.
+
+### Fixed
+
+- An order whose `effort_budget` ran out is finished by one bounded step instead of left with units
+  behind.
+- A made-to-measure box is filled under a small budget: 400 of 500 equal items at 400 candidates,
+  where 17 were placed.
+- The block solver reports `top_load`, the weight each piece bears.
+- A light item beside a very heavy tare is reported as `axle_overloaded`.
+
+### Changed
+
+- An execution plan reads `12.0` as 12.
+- A fraction with more than 4,300 digits on a side is refused.
+- The board of a made-to-measure box counts in the weight ceiling of 2^63 − 1 ticks. A
+  request past it is refused by name.
+
 ## [1.14.1]
 
 Fixes found in 1.14.0 and earlier code. No API change.

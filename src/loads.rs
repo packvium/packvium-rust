@@ -5,6 +5,7 @@
 use crate::contact_graph::ContactGraph;
 use crate::geometry::Aabb;
 use crate::model::Placement;
+use crate::units::Weight;
 use std::cmp::Reverse;
 
 /// The item facts the bearing rules read about one box, and nothing else. `Placement`
@@ -55,6 +56,17 @@ impl LoadSubject for Placement {
 pub fn calculate_top_loads(placements: &[Placement]) -> Option<Vec<i128>> {
     let graph = ContactGraph::from_placements(placements);
     calculate_top_loads_with_graph(placements, &graph)
+}
+
+/// Record on each placement the load it bears; a scene the bearing rules refuse keeps what it
+/// had. O(n log n + e) time over e contacts, O(n + e) space.
+pub(crate) fn settle_top_loads(placements: &mut [Placement]) {
+    let Some(loads) = calculate_top_loads(placements) else {
+        return;
+    };
+    for (placement, load) in placements.iter_mut().zip(loads) {
+        placement.top_load = Weight(load.clamp(0, i64::MAX as i128) as i64);
+    }
 }
 
 pub(crate) fn calculate_top_loads_with_graph<T: LoadSubject>(

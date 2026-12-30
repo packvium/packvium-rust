@@ -1,3 +1,4 @@
+use super::block_beam::{BlockBeamSearch, BlockType, LoadRules};
 use super::extreme::{
     OpenedContainers, billed_dimensional_weight, containers_needed, keep_cheaper_plan,
     ranks_by_volume, score_solution,
@@ -5,6 +6,7 @@ use super::extreme::{
 use super::maximal::{Space, subtract_all};
 use crate::deadline::Deadline;
 use crate::geometry::{Aabb, Dimensions, Point, Rotation, ShapeType};
+use crate::loads::settle_top_loads;
 use crate::model::*;
 use crate::solver::PlacementConstraint;
 use crate::units::{Length, Weight};
@@ -12,8 +14,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A completely filled rectangular lattice of one item type, set in a space's low corner.
 #[derive(Clone)]
-struct Block {
+struct Lattice {
     space: Space,
     item_id: String,
     rotation: Rotation,
@@ -23,6 +26,11 @@ struct Block {
     ny: i64,
     nz: i64,
     count: usize,
+}
+
+#[derive(Clone)]
+struct Block {
+    lattice: Lattice,
     key: (
         i128,
         i128,
@@ -47,6 +55,30 @@ const LOOKAHEAD_WIDTH: usize = 4;
 /// The lookahead's lattice-node budget per mode, as a multiple of `container_plan_node_limit`.
 const LOOKAHEAD_NODE_FACTOR: usize = 64;
 
+/// Search nodes one container's block beam may spend, as in Python
+/// (`BLOCK_BEAM_NODE_LIMIT`).
+const BLOCK_BEAM_NODE_LIMIT: usize = 10_000;
+/// The same under `balanced`, which is chosen for its speed (`BALANCED_BLOCK_BEAM_NODE_LIMIT`).
+const BALANCED_BLOCK_BEAM_NODE_LIMIT: usize = 1_000;
+
+/// How one container of a block start is loaded.
+#[derive(Clone, Copy)]
+enum Loader {
+    /// The leading lattice of each round, under each of these modes.
+    Lattices(&'static [bool]),
+    /// A beam over blocks of at most this many search nodes.
+    Beam(usize),
+}
+
+impl Loader {
+    fn solver_name(self) -> &'static str {
+        match self {
+            Self::Lattices(_) => "homogeneous_blocks",
+            Self::Beam(_) => "block_beam",
+        }
+    }
+}
+
 /// The block a container commits next leads with its piece count.
 const COUNT_FIRST: bool = false;
 /// The block a container commits next leads with the volume it fills.
@@ -68,7 +100,7 @@ pub(crate) fn pack_homogeneous_blocks(
         pack_blocks(
             &with_block_node_limit(request),
             items,
-            &[COUNT_FIRST, VOLUME_FIRST],
+            Loader::Lattices(&[COUNT_FIRST, VOLUME_FIRST]),
             deadline,
         )
     })
@@ -115,9 +147,26 @@ pub(crate) fn pack_block_start(
     pack_blocks(
         &bounded,
         items,
-        block_start_modes(&request.config, request.items.len() == 1),
+        Loader::Lattices(block_start_modes(&request.config, request.items.len() == 1)),
         deadline,
     )
+}
+
+/// The block beam the portfolio adds where it is switched on; the caller has already
+/// established [`supports_block_start`]. Bounds in [`BlockBeamSearch`], for at most
+/// `BLOCK_BEAM_NODE_LIMIT` nodes per trial container, or `BALANCED_BLOCK_BEAM_NODE_LIMIT`
+/// under `balanced`.
+pub(crate) fn pack_block_beam_start(
+    request: &PackingRequest,
+    items: &[ItemInstance],
+    deadline: &Deadline,
+) -> PackingResult {
+    let node_limit = if request.config.profile == SolverProfile::Balanced {
+        BALANCED_BLOCK_BEAM_NODE_LIMIT
+    } else {
+        BLOCK_BEAM_NODE_LIMIT
+    };
+    pack_blocks(request, items, Loader::Beam(node_limit), deadline)
 }
 
 fn block_start_modes(config: &PackingConfig, one_item_type: bool) -> &'static [bool] {
@@ -134,7 +183,7 @@ fn block_start_modes(config: &PackingConfig, one_item_type: bool) -> &'static [b
 fn pack_blocks(
     request: &PackingRequest,
     items: &[ItemInstance],
-    modes: &[bool],
+    loader: Loader,
     deadline: &Deadline,
 ) -> PackingResult {
     let deadline = &deadline.for_start();
@@ -156,30 +205,34 @@ fn pack_blocks(
         &mut metrics,
         &mut plan,
         |metrics, plan, projected_cost| {
-            block_rounds(request, modes, deadline, metrics, plan, projected_cost)
+            block_rounds(request, loader, deadline, metrics, plan, projected_cost)
         },
     );
     let OpenedContainers {
-        packed, remaining, ..
+        mut packed,
+        remaining,
+        ..
     } = plan;
+    // Once, on the containers kept: nothing the block search decides reads a load.
+    for container in &mut packed {
+        settle_top_loads(&mut container.placements);
+    }
 
     let timed_out = deadline.expired();
+    let effort_limited = deadline.effort_stopped();
+    // A truncated beam cannot establish that stock alone left the copies out.
+    let reason = if timed_out {
+        "time_limit"
+    } else if matches!(loader, Loader::Beam(_)) && effort_limited {
+        "effort_limit"
+    } else {
+        "search_exhausted"
+    };
     let unpacked = remaining
         .into_iter()
-        .map(|instance| {
-            UnpackedItem::new(
-                instance,
-                if timed_out {
-                    "time_limit".into()
-                } else {
-                    "search_exhausted".into()
-                },
-                Vec::new(),
-            )
-        })
+        .map(|instance| UnpackedItem::new(instance, reason.into(), Vec::new()))
         .collect::<Vec<_>>();
     let score = score_solution(&packed, &unpacked, &request.config);
-    let effort_limited = deadline.effort_stopped();
     PackingResult {
         status: if unpacked.is_empty() {
             PackingStatus::Feasible
@@ -192,7 +245,7 @@ fn pack_blocks(
         unpacked,
         algorithm: AlgorithmReport {
             profile: request.config.profile.as_str().into(),
-            solver: "homogeneous_blocks".into(),
+            solver: loader.solver_name().into(),
             duration_ms: deadline.elapsed_ms_since(started),
             seed: request.config.seed,
             time_limit_reached: timed_out,
@@ -217,7 +270,7 @@ fn pack_blocks(
 /// seats, or under `projected_cost` by what opening its type for all that is left would cost.
 fn block_rounds(
     request: &PackingRequest,
-    modes: &[bool],
+    loader: Loader,
     deadline: &Deadline,
     metrics: &mut SolverMetrics,
     plan: &mut OpenedContainers,
@@ -246,15 +299,27 @@ fn block_rounds(
             if plan.inventory.get(&container.id).copied().flatten() == Some(0) {
                 continue;
             }
-            let (candidate, next, reached) = pack_one(
-                container,
-                plan.sequences.get(&container.id).copied().unwrap_or(0) + 1,
-                &plan.remaining,
-                request,
-                modes,
-                deadline,
-                metrics,
-            );
+            let sequence = plan.sequences.get(&container.id).copied().unwrap_or(0) + 1;
+            let (candidate, next, reached) = match loader {
+                Loader::Lattices(modes) => pack_one(
+                    container,
+                    sequence,
+                    &plan.remaining,
+                    request,
+                    modes,
+                    deadline,
+                    metrics,
+                ),
+                Loader::Beam(node_limit) => beam_one(
+                    container,
+                    sequence,
+                    &plan.remaining,
+                    request,
+                    node_limit,
+                    deadline,
+                    metrics,
+                ),
+            };
             if candidate.placements.is_empty() {
                 continue;
             }
@@ -435,6 +500,110 @@ fn pack_one(
         )
     });
     (packed, remaining, reached)
+}
+
+/// One container's load by the block beam, or the best one found before a limit.
+fn beam_one(
+    container: &Container,
+    sequence: usize,
+    items: &[ItemInstance],
+    request: &PackingRequest,
+    node_limit: usize,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+) -> Solution {
+    let mut round = Round::start(container, sequence, items);
+    let types = round
+        .remaining
+        .iter()
+        .filter_map(|(item_id, available)| {
+            let item = &available.first()?.item;
+            let forms = item.dimensions.unique_rotations(&item.allowed_rotations);
+            Some((item_id.clone(), item.weight.0, available.len(), forms))
+        })
+        .collect::<Vec<_>>();
+    let envelope = |physical: &Dimensions| physical.expand(request.config.clearance);
+    let beam_types = types
+        .iter()
+        .map(|(_, weight, count, forms)| BlockType {
+            forms: forms
+                .iter()
+                .map(|(_, physical)| {
+                    let Dimensions {
+                        length,
+                        width,
+                        height,
+                    } = envelope(physical);
+                    [length.0, width.0, height.0]
+                })
+                .collect(),
+            volume: forms.first().map_or(0, |(_, physical)| physical.volume()),
+            weight: *weight,
+            count: *count as i64,
+        })
+        .collect::<Vec<_>>();
+    let inner = container.inner_dimensions;
+    let rules = LoadRules {
+        container: [inner.length.0, inner.width.0, inner.height.0],
+        // Score only loads that can be committed within both counted limits.
+        max_pieces: container
+            .max_items
+            .map(|limit| limit as i64)
+            .into_iter()
+            .chain(i64::try_from(placement_room(request, metrics)).ok())
+            .min(),
+        max_weight: container.max_payload.map(|payload| payload.0),
+        by_volume: ranks_by_volume(&request.config),
+    };
+    let node_ceiling = metrics.search_nodes_expanded + node_limit as u64;
+    let mut blocks = BlockBeamSearch::new(&rules, &beam_types, || {
+        if deadline.expired()
+            || deadline.effort_stops(request, metrics)
+            || metrics.search_nodes_expanded >= node_ceiling
+        {
+            return false;
+        }
+        metrics.search_nodes_expanded += 1;
+        true
+    })
+    .run();
+    // Lowest first, so a block finds everything it rests on already set.
+    blocks.sort_by_key(|block| (block.bounds[2], block.bounds[1], block.bounds[0]));
+    for block in blocks {
+        let (item_id, _, _, forms) = &types[block.type_index];
+        let (rotation, physical) = forms[block.form_index];
+        let [x1, y1, z1, x2, y2, z2] = block.bounds;
+        let [nx, ny, nz] = block.counts;
+        let lattice = Lattice {
+            space: Space(Aabb {
+                origin: Point {
+                    x: x1,
+                    y: y1,
+                    z: z1,
+                },
+                dimensions: Dimensions {
+                    length: Length(x2 - x1),
+                    width: Length(y2 - y1),
+                    height: Length(z2 - z1),
+                },
+            }),
+            item_id: item_id.clone(),
+            rotation,
+            physical,
+            envelope: envelope(&physical),
+            nx,
+            ny,
+            nz,
+            count: (nx * ny * nz) as usize,
+        };
+        if !place_within_budget(&mut round, &lattice, request, deadline, metrics) {
+            break;
+        }
+    }
+    if round.packed.placements.len() < items.len() && placement_room(request, metrics) == 0 {
+        deadline.effort_stops(request, metrics);
+    }
+    round.finish(deadline.expired())
 }
 
 /// Placement identities in commit order, the final tie-break between two modes.
@@ -858,15 +1027,17 @@ fn leading_blocks(
                 leading.insert(
                     at,
                     Block {
-                        space: *space,
-                        item_id: (*item_id).clone(),
-                        rotation,
-                        physical,
-                        envelope,
-                        nx,
-                        ny,
-                        nz,
-                        count,
+                        lattice: Lattice {
+                            space: *space,
+                            item_id: (*item_id).clone(),
+                            rotation,
+                            physical,
+                            envelope,
+                            nx,
+                            ny,
+                            nz,
+                            count,
+                        },
                         key,
                     },
                 );
@@ -877,16 +1048,41 @@ fn leading_blocks(
     (leading, false)
 }
 
-/// Place every member of `block`, bottom layer first, and carve it from the free spaces.
+/// Place every member of `block`, bottom layer first, and carve it from the free spaces;
+/// `false` when the effort budget stopped it. O(count * p) time for the bottom layer's support.
+fn commit(
+    round: &mut Round,
+    block: &Block,
+    request: &PackingRequest,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+) -> bool {
+    let lattice = &block.lattice;
+    if !place_within_budget(round, lattice, request, deadline, metrics) {
+        return false;
+    }
+    let occupied = Aabb {
+        origin: lattice.space.0.origin,
+        dimensions: Dimensions {
+            length: Length(lattice.nx * lattice.envelope.length.0),
+            width: Length(lattice.ny * lattice.envelope.width.0),
+            height: Length(lattice.nz * lattice.envelope.height.0),
+        },
+    };
+    round.spaces = subtract_all(std::mem::take(&mut round.spaces), occupied, metrics);
+    true
+}
+
+/// Place `block`'s members, bottom layer first, and leave the free spaces alone.
 ///
 /// Each member is one counted candidate and placement attempt. When the effort budget has
 /// room for fewer than the whole block, only the members it has room for are placed, the
 /// stop is recorded and `false` says the search ends here: no counter passes its limit
 ///. Members go x fastest, then y, then z, so a member above the bottom layer always
-/// rests on the member beneath it. O(count * p) time for the bottom layer's support.
-fn commit(
+/// rests on the member beneath it.
+fn place_within_budget(
     round: &mut Round,
-    block: &Block,
+    block: &Lattice,
     request: &PackingRequest,
     deadline: &Deadline,
     metrics: &mut SolverMetrics,
@@ -898,22 +1094,13 @@ fn commit(
         deadline.effort_stops(request, metrics);
         return false;
     }
-    let occupied = Aabb {
-        origin: block.space.0.origin,
-        dimensions: Dimensions {
-            length: Length(block.nx * block.envelope.length.0),
-            width: Length(block.ny * block.envelope.width.0),
-            height: Length(block.nz * block.envelope.height.0),
-        },
-    };
-    round.spaces = subtract_all(std::mem::take(&mut round.spaces), occupied, metrics);
     true
 }
 
 /// The block's first `members` members, x fastest, then y, then z.
 fn place_members(
     round: &mut Round,
-    block: &Block,
+    block: &Lattice,
     members: usize,
     request: &PackingRequest,
     metrics: &mut SolverMetrics,
@@ -988,9 +1175,14 @@ fn place_members(
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNT_FIRST, Group, VOLUME_FIRST, block_start_modes, group_winner};
+    use super::{
+        COUNT_FIRST, Group, VOLUME_FIRST, block_start_modes, group_winner, pack_block_beam_start,
+        pack_block_start, pack_homogeneous_blocks,
+    };
     use crate::deadline::Deadline;
-    use crate::model::{PackingConfig, PackingRequest, SolverMetrics, SolverProfile};
+    use crate::model::{
+        PackingConfig, PackingRequest, PackingResult, SolverMetrics, SolverProfile,
+    };
     use crate::pack_json;
 
     /// The 1.6.0 walk ranked every node of a group by its whole key; with the space,
@@ -1435,5 +1627,196 @@ mod tests {
                 truncated && result["summary"]["unpacked_item_count"] == 0;
         }
         assert!(cut_with_the_first_plan_complete);
+    }
+
+    fn beam_load(effort_budget: serde_json::Value) -> (PackingRequest, PackingResult) {
+        beam_load_under("quality", "default", effort_budget)
+    }
+
+    fn beam_load_under(
+        profile: &str,
+        objective: &str,
+        effort_budget: serde_json::Value,
+    ) -> (PackingRequest, PackingResult) {
+        let request = crate::api::request_from_json(&serde_json::json!({
+            "units": {"length": "mm"},
+            "configuration": {"solver_profile": profile, "objective": objective,
+                              "time_limit_ms": 60_000, "clearance": "1",
+                              "effort_budget": effort_budget},
+            "items": [
+                {"id": "a", "quantity": 40, "weight": {"value": "7", "unit": "g"},
+                 "dimensions": {"length": "108", "width": "76", "height": "30"}},
+                {"id": "b", "quantity": 33, "weight": {"value": "5", "unit": "g"},
+                 "dimensions": {"length": "110", "width": "43", "height": "25"}}
+            ],
+            "containers": [{"id": "box", "quantity": 2,
+                "max_payload": {"value": "400", "unit": "g"},
+                "inner_dimensions": {"length": "300", "width": "233", "height": "200"}}]
+        }))
+        .expect("a valid request");
+        let result =
+            pack_block_beam_start(&request, &request.free_instances(), &Deadline::new(60_000));
+        (request, result)
+    }
+
+    #[test]
+    fn the_block_beam_loads_every_container_within_the_rules() {
+        let (request, result) = beam_load(serde_json::json!({"max_search_nodes": 40_000}));
+        assert_eq!(result.algorithm.solver, "block_beam");
+        assert_eq!(result.containers.len(), 2);
+        let report = crate::validation::IndependentValidator.validate(&request, &result);
+        assert!(report.valid);
+        let raised = result
+            .containers
+            .iter()
+            .flat_map(|container| &container.placements)
+            .filter(|placement| placement.envelope_origin.z > 0)
+            .count();
+        assert!(raised > 0, "nothing was stacked, so no support was read");
+    }
+
+    #[test]
+    fn every_block_loader_reports_the_load_each_piece_bears() {
+        let request = crate::api::request_from_json(&serde_json::json!({
+            "units": {"length": "mm"},
+            "configuration": {"solver_profile": "quality", "time_limit_ms": 60_000,
+                              "effort_budget": {"max_search_nodes": 1_000}},
+            "items": [{"id": "cube", "quantity": 4, "weight": {"value": "1000", "unit": "g"},
+                       "dimensions": {"length": "100", "width": "100", "height": "100"}}],
+            "containers": [{"id": "tower", "inner_dimensions":
+                {"length": "110", "width": "110", "height": "400"}}]
+        }))
+        .expect("a valid request");
+        let gram = request.items[0].weight.0 / 1_000;
+        let (items, deadline) = (request.free_instances(), Deadline::new(60_000));
+        for result in [
+            pack_homogeneous_blocks(&request, &items, &[], &deadline).expect("a supported request"),
+            pack_block_start(&request, &items, &deadline),
+            pack_block_beam_start(&request, &items, &deadline),
+        ] {
+            let mut loads = result.containers[0]
+                .placements
+                .iter()
+                .map(|placement| (placement.position.z, placement.top_load.0 / gram))
+                .collect::<Vec<_>>();
+            loads.sort_unstable();
+            let loads = loads.into_iter().map(|(_, load)| load).collect::<Vec<_>>();
+            assert_eq!(loads, [3_000, 2_000, 1_000, 0]);
+        }
+    }
+
+    #[test]
+    fn more_nodes_do_not_worsen_a_capped_load() {
+        for cap in ["max_placement_attempts", "max_candidates_evaluated"] {
+            for nodes in [10, 20] {
+                let request = crate::api::request_from_json(&serde_json::json!({
+                    "configuration": {"solver_profile": "quality", "objective": "maximum_volume",
+                        "time_limit_ms": 60000, "effort_budget": {(cap): 2, "max_search_nodes": nodes}},
+                    "items": [
+                        {"id":"A","quantity":8,"allowed_rotations":["LWH"],
+                         "dimensions":{"length":"2","width":"2","height":"1"}},
+                        {"id":"B","quantity":5,"allowed_rotations":["LWH"],
+                         "dimensions":{"length":"1","width":"2","height":"5"}},
+                        {"id":"C","quantity":5,"allowed_rotations":["LWH"],
+                         "dimensions":{"length":"5","width":"5","height":"5"}}
+                    ],
+                    "containers":[{"id":"box","quantity":1,
+                        "inner_dimensions":{"length":"7","width":"6","height":"6"}}]
+                })).expect("valid capped order");
+                let result = pack_block_beam_start(
+                    &request,
+                    &request.free_instances(),
+                    &Deadline::new(60_000),
+                );
+                let mut ids = result.containers[0]
+                    .placements
+                    .iter()
+                    .map(|p| p.instance.item.id.as_str())
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, ["B", "C"], "{cap} at {nodes}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_block_beam_stops_at_every_counted_limit() {
+        let (_, one_block) = beam_load(serde_json::json!({"max_search_nodes": 1}));
+        assert_eq!(one_block.algorithm.metrics.search_nodes_expanded, 1);
+        assert_eq!(one_block.containers.len(), 1);
+        let (_, few) = beam_load(serde_json::json!({"max_placement_attempts": 5}));
+        assert_eq!(few.algorithm.placements_attempted, 5);
+        assert!(few.algorithm.effort_limit_reached);
+    }
+
+    /// The same rows as `test_the_loads_the_rust_core_pins_under_every_limit` in Python: pieces in
+    /// each container, nodes, attempts, candidates and a digest of every position and size.
+    #[test]
+    fn the_block_beam_loads_what_python_loads_under_every_limit() {
+        let millimetres = 16_000;
+        for (profile, objective, budget, expected) in [
+            (
+                "balanced",
+                "maximum_volume",
+                serde_json::json!({"max_search_nodes": 40_000}),
+                (vec![56, 17], 1_002, 73, 73, 209_651),
+            ),
+            (
+                "quality",
+                "default",
+                serde_json::json!({"max_search_nodes": 40_000}),
+                (vec![63, 10], 10_002, 73, 73, 272_455),
+            ),
+            (
+                "quality",
+                "default",
+                serde_json::json!({"max_search_nodes": 1}),
+                (vec![36], 1, 36, 36, 294_303),
+            ),
+            (
+                "quality",
+                "default",
+                serde_json::json!({"max_search_nodes": 3_000}),
+                (vec![63], 3_000, 63, 63, 351_279),
+            ),
+            (
+                "quality",
+                "default",
+                serde_json::json!({"max_placement_attempts": 5}),
+                (vec![5], 258, 5, 5, 66_109),
+            ),
+            (
+                "quality",
+                "default",
+                serde_json::json!({"max_candidates_evaluated": 70}),
+                (vec![63, 7], 12_952, 70, 70, 297_607),
+            ),
+        ] {
+            let (_, result) = beam_load_under(profile, objective, budget.clone());
+            let pieces = result
+                .containers
+                .iter()
+                .map(|container| container.placements.len());
+            let digest = result
+                .containers
+                .iter()
+                .flat_map(|container| &container.placements)
+                .flat_map(|placement| {
+                    let (at, size) = (placement.position, placement.dimensions);
+                    let ticks = [at.x, at.y, at.z, size.length.0, size.width.0, size.height.0];
+                    let kind = i64::from(placement.instance.item.id.as_bytes()[0]);
+                    std::iter::once(kind).chain(ticks.map(|value| value / millimetres))
+                })
+                .fold(0, |digest, value| (digest * 31 + value) % 1_000_003);
+            let algorithm = &result.algorithm;
+            let seen = (
+                pieces.collect::<Vec<_>>(),
+                algorithm.metrics.search_nodes_expanded,
+                algorithm.placements_attempted,
+                algorithm.candidates_evaluated,
+                digest,
+            );
+            assert_eq!(seen, expected, "{profile} {budget}");
+        }
     }
 }

@@ -563,6 +563,21 @@ pub struct RateTable {
 }
 
 impl RateTable {
+    /// A tariff with no minimum charge, no fuel surcharge and no stated currency, the values a
+    /// JSON request gets when it leaves those fields out.
+    ///
+    /// Set the rest with struct update syntax, which keeps compiling when a release adds a
+    /// field: `RateTable { minimum_charge_minor: 650, ..RateTable::new(brackets, prices) }`.
+    pub fn new(weight_brackets_g: Vec<i64>, prices_minor: Vec<i64>) -> Self {
+        Self {
+            weight_brackets_g,
+            prices_minor,
+            minimum_charge_minor: 0,
+            fuel_surcharge_permille: 0,
+            currency: None,
+        }
+    }
+
     /// The exact landed cost of one shipment at this billed weight, in minor units.
     ///
     /// `None` above the last bracket rather than a clamp to the top price: clamping would
@@ -1566,7 +1581,7 @@ pub fn axle_balanced_origins(
             .saturating_sub((max_load.0 as i128).saturating_mul(denominator))
             .saturating_sub(other_doubled_x);
         let doubled_centre = ceil_div(required, item_weight); // never understate what front needs
-        origins.push(ceil_div(doubled_centre - item_length as i128, 2) as i64); // stay on the safe side
+        origins.push(saturated(ceil_div(doubled_centre - item_length as i128, 2))); // stay on the safe side
     }
     if let Some(max_load) = rear.max_load {
         // Largest doubled centre for which rear_numerator <= rear limit * denominator.
@@ -1579,7 +1594,9 @@ pub fn axle_balanced_origins(
             )
             .saturating_sub(other_doubled_x);
         let doubled_centre = allowed.div_euclid(item_weight); // never overstate what rear allows
-        origins.push((doubled_centre - item_length as i128).div_euclid(2) as i64); // stay on the safe side
+        origins.push(saturated(
+            (doubled_centre - item_length as i128).div_euclid(2),
+        )); // stay on the safe side
     }
     origins
 }
@@ -1609,6 +1626,11 @@ pub fn axle_admits_alone(container: &Container, item_weight: Weight, envelope_le
         .map(|_| origins[origins.len() - 1])
         .unwrap_or(last_origin);
     lowest.max(0) <= highest.min(last_origin)
+}
+
+/// An origin past `i64` lies outside every container, so the nearest one says the same.
+fn saturated(origin: i128) -> i64 {
+    origin.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn ceil_div(a: i128, b: i128) -> i128 {
@@ -2752,6 +2774,18 @@ mod tests {
         assert!(axle_balanced_origins(&flat, &[], Weight(1_000), SIDE).is_empty());
         assert!(axle_admits_alone(&flat, Weight(1_000), SIDE));
         assert!(!axle_admits_alone(&flat, Weight(1_000), SIDE * 11));
+    }
+
+    /// A light item beside a heavy tare balances past `i64`, which lies outside any
+    /// container. Wrapped, that origin came back inside and the axle was not named.
+    #[test]
+    fn an_axle_origin_past_sixty_four_bits_is_held_at_the_nearest_one() {
+        let heavy = trailer(axles(1), Weight(i64::MAX / 2));
+        assert_eq!(
+            axle_balanced_origins(&heavy, &[], Weight(1), SIDE),
+            [i64::MAX]
+        );
+        assert!(!axle_admits_alone(&heavy, Weight(1), SIDE));
     }
 
     /// A weightless item changes no reaction, so whether it is admitted alone is whether the

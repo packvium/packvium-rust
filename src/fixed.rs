@@ -17,7 +17,7 @@ use crate::canonical_json::{
 use crate::contact_graph::ContactGraph;
 use crate::error::{PackError, PackResult, RequestError};
 use crate::geometry::{Point, Rotation, ShapeType};
-use crate::loads::calculate_top_loads;
+use crate::loads::settle_top_loads;
 use crate::model::{placement_id, *};
 use crate::pallet_overhang::{Deck, floor_support};
 use crate::request_errors::orientation_refusal;
@@ -610,10 +610,6 @@ fn with_support_and_loads(mut placements: Vec<Placement>, deck: Option<Deck>) ->
     for (placement, ratio) in placements.iter_mut().zip(ratios) {
         placement.support_ratio = ratio;
     }
-    if let Some(loads) = calculate_top_loads(&placements) {
-        for (placement, load) in placements.iter_mut().zip(loads) {
-            placement.top_load = Weight(load.clamp(0, i64::MAX as i128) as i64);
-        }
-    }
+    settle_top_loads(&mut placements);
     placements
 }

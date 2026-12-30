@@ -11,8 +11,8 @@
 ==============================================================================
 2. What happened on the dock, recorded against that plan
 ==============================================================================
-  revision 1, parent sha256:a840ef93217b320d...
-  approved artifact sha256:78fe429fea864fa7..., replay exact
+  revision 1, parent sha256:05eb3fecb8ddfb88...
+  approved artifact sha256:a0d0acc7fd1693e7..., replay exact
   locked by its id:    ["tote#1",0,0,0,"cube","LWH"]
   slabs still to pack: 1
   fixed placements:    1

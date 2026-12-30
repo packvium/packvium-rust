@@ -46,12 +46,14 @@ pub use explain::{
     explanation_for_unpacked_item,
 };
 pub use geometry::{Aabb, Dimensions, Point, Rotation, ShapeType};
+pub use hull::{DegenerateHull, HullShape};
 pub use made_to_measure::MadeToMeasure;
 pub use model::{
-    AlgorithmReport, BagOrientation, Container, DeformableBoundary, EffortBudget, FixedPlacement,
-    Item, ItemInstance, Obstacle, PackedContainer, PackingConfig, PackingRequest, PackingResult,
-    PackingStatus, Placement, ReasonProof, RejectionObservation, ResultFact, SolverMetrics,
-    SolverProfile, StartRecord, UnpackedItem, aggregate_termination,
+    AlgorithmReport, Axle, BagOrientation, Container, DeformableBoundary, EffortBudget,
+    FixedPlacement, Item, ItemInstance, LatticeSummary, Obstacle, PackedContainer, PackingConfig,
+    PackingRequest, PackingResult, PackingStatus, Placement, RateTable, ReasonProof,
+    RejectionObservation, ResultFact, SolverMetrics, SolverProfile, StartRecord, UnpackedItem,
+    aggregate_termination,
 };
 pub use nested::{
     NestedLevel, NestedPackingRequest, NestedPackingResult, pack_nested, pack_nested_with,

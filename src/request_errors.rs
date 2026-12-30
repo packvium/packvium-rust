@@ -13,6 +13,7 @@ use crate::fixed::unknown_keys;
 use crate::geometry::Rotation;
 use crate::hull;
 use crate::made_to_measure::MadeToMeasure;
+use crate::model::RateTable;
 use crate::units::{MeasureKind, Overflowed, measure_ticks, overflowed_measure};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -128,7 +129,7 @@ pub(crate) fn check_request(data: &Value) -> Checked<&str> {
         )?;
     }
     require_unique_ids(containers, "containers")?;
-    total_weight(items, containers)?;
+    total_weight(items, containers, unit)?;
     total_money(items, containers, unit)?;
     total_item_units(items.iter().map(|item| {
         present(item.get("quantity"))
@@ -304,7 +305,7 @@ fn total_billed(
                 .map(i128::from);
             let billed =
                 capped_dimensional_weight(box_, i128::from(divisor), &length_unit, &weight_unit)
-                    + weight(container, "tare_weight");
+                    + heaviest_tare(map, unit);
             (quantity, billed)
         })
         .collect();
@@ -332,9 +333,35 @@ pub(crate) fn total_item_units(quantities: impl IntoIterator<Item = i128>) -> Ch
     Ok(())
 }
 
+/// The most one container of this type can weigh empty, in ticks: its declared tare, and with a
+/// machine the board of its largest box as well. `O(1)`.
+fn heaviest_tare(container: &Map<String, Value>, unit: &str) -> i128 {
+    let ticks = |value: Option<&Value>| {
+        present(value)
+            .and_then(|value| measure_ticks(value, "g", MeasureKind::Weight).ok())
+            .unwrap_or(0)
+    };
+    let declared = ticks(container.get("tare_weight"));
+    let Some(machine) = present(container.get("made_to_measure")) else {
+        return declared;
+    };
+    MadeToMeasure {
+        minimum: [0; 3],
+        increment: [1; 3],
+        cost_per_square_metre_minor: 0,
+        tare_per_square_metre: ticks(machine.get("tare_per_square_metre")) as i64,
+        outer_allowance: [0; 3],
+    }
+    .largest_box_tare(
+        inner_ticks(container, unit).map(|side| side as i64),
+        declared as i64,
+    )
+}
+
 /// Every item's weight times its quantity, plus the heaviest tare, against `MAX_WEIGHT_TICKS`:
-/// no container's gross weight can pass it. Each value was admitted above. O(items + containers).
-fn total_weight(items: &[Value], containers: &[Value]) -> Checked {
+/// no container's gross weight can pass it. A made-to-measure container's tare is its largest
+/// box's. Each value was admitted above. O(items + containers).
+fn total_weight(items: &[Value], containers: &[Value], unit: &str) -> Checked {
     let ticks = |holder: &Value, name: &str| {
         present(holder.get(name))
             .and_then(|value| measure_ticks(value, "g", MeasureKind::Weight).ok())
@@ -342,7 +369,8 @@ fn total_weight(items: &[Value], containers: &[Value]) -> Checked {
     };
     let heaviest_tare = containers
         .iter()
-        .map(|container| ticks(container, "tare_weight"))
+        .filter_map(Value::as_object)
+        .map(|container| heaviest_tare(container, unit))
         .max()
         .unwrap_or(0);
     let total = items.iter().fold(heaviest_tare, |total, item| {
@@ -1165,6 +1193,26 @@ pub(crate) fn top_bracket_landed_minor(
     base + (base * fuel_permille + 999) / 1000
 }
 
+/// The range of a typed table's integers, which `rate_table` checks on the JSON path. O(brackets).
+pub(crate) fn rate_table_integers(table: &RateTable, at: &str) -> Checked {
+    for (name, values, minimum) in [
+        ("weight_brackets_g", &table.weight_brackets_g, 1),
+        ("prices_minor", &table.prices_minor, 0),
+    ] {
+        let listed = join(at, name);
+        for (index, value) in values.iter().enumerate() {
+            exact_integer(*value, &join(&listed, &index.to_string()), minimum)?;
+        }
+    }
+    for (name, value) in [
+        ("minimum_charge_minor", table.minimum_charge_minor),
+        ("fuel_surcharge_permille", table.fuel_surcharge_permille),
+    ] {
+        exact_integer(value, &join(at, name), 0)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn rate_table_ceiling(
     top_price: i128,
     minimum_charge: i128,
@@ -1312,6 +1360,25 @@ fn require_unique_ids(entries: &[Value], key: &str) -> Checked {
 
 // ------------------------------------------------------------------------------ primitives
 
+/// What `integer` accepts, for a value that is already an integer.
+fn exact_integer(value: i64, field: &str, minimum: i64) -> Checked {
+    if value < minimum {
+        Err(below_minimum(field, minimum))
+    } else if value.unsigned_abs() > MAX_EXACT_MAGNITUDE {
+        Err(past_exact_magnitude(field))
+    } else {
+        Ok(())
+    }
+}
+
+fn past_exact_magnitude(field: &str) -> RequestError {
+    RequestError::new(
+        "above_maximum",
+        field,
+        format!("must be at most {MAX_EXACT_MAGNITUDE}"),
+    )
+}
+
 fn integer(value: &Value, field: &str, minimum: i64) -> Checked {
     match json_integer(value) {
         Some(number) if number < minimum => Err(below_minimum(field, minimum)),
@@ -1339,11 +1406,7 @@ fn non_integer(value: &Value, field: &str, minimum: i64) -> RequestError {
     if below {
         below_minimum(field, minimum)
     } else {
-        RequestError::new(
-            "above_maximum",
-            field,
-            format!("must be at most {MAX_EXACT_MAGNITUDE}"),
-        )
+        past_exact_magnitude(field)
     }
 }
 

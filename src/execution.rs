@@ -73,12 +73,14 @@ fn object<'a>(value: &'a Value, path: &str) -> PlanResult<&'a Map<String, Value>
 }
 
 /// A score entry or a coordinate in ticks, refused unless it is an exact integer. The reader
-/// keeps a literal with a fraction or an exponent a float, so `12.0` is refused as the
-/// reference refuses it; the value is spelled as the reference's `str()` spells it. O(1).
+/// keeps a literal with a fraction or an exponent a float; a whole one (`12.0`) is that
+/// integer, because JavaScript cannot tell the two apart once the text is parsed. A
+/// refused value is spelled as the reference's `str()` spells it. O(1).
 fn exact_integer(value: &Value, what: &str) -> PlanResult<i64> {
     // `as_i64` is `None` for a float, a boolean, a string and a null alike.
     value
         .as_i64()
+        .or_else(|| canonical_json::json_integer(value))
         .map_or_else(|| not_an_exact_integer(value, what), Ok)
 }
 
@@ -632,10 +634,10 @@ mod tests {
 
     #[test]
     fn a_score_term_that_is_not_an_exact_integer_is_refused_as_the_reference_spells_it() {
-        // Python's `str()` of the term, quoted: a whole float is still a float.
+        // Python's `str()` of the term, quoted: a float past the exact range is still a float.
         for (score, got) in [
             ("[0,1,0,1.5,1000000]", "'1.5'"),
-            ("[0,1,0,0,12.0]", "'12.0'"),
+            ("[0,1,0,0,9007199254740992.0]", "'9007199254740992.0'"),
             ("[0,1,0,0,1e16]", "'1e+16'"),
             ("[true,1,0,0,1000000]", "'True'"),
             ("[0,false,0,0,1000000]", "'False'"),
@@ -733,7 +735,11 @@ mod tests {
         let ticks = |got: &str| format!("position.x.ticks must be an exact integer, got {got}");
         for (pointer, value, message) in [
             ("/position/x/ticks", Some(json!(12.7)), ticks("'12.7'")),
-            ("/position/x/ticks", Some(json!(12.0)), ticks("'12.0'")),
+            (
+                "/position/x/ticks",
+                Some(json!(9007199254740992.0)),
+                ticks("'9007199254740992.0'"),
+            ),
             ("/position/x/ticks", Some(json!("12")), ticks("'12'")),
             ("/position/x/ticks", Some(json!(true)), ticks("'True'")),
             ("/position/x/ticks", Some(Value::Null), ticks("'None'")),

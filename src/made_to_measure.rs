@@ -148,6 +148,16 @@ impl MadeToMeasure {
 }
 
 impl Container {
+    /// The most one container of this type can weigh empty, in ticks: its declared tare, and
+    /// with a machine the board of its largest box as well. `O(1)`.
+    pub(crate) fn heaviest_tare(&self) -> i128 {
+        let declared = self.tare_weight.0;
+        self.made_to_measure
+            .map_or(i128::from(declared), |machine| {
+                machine.largest_box_tare(sides_of(self.inner_dimensions), declared)
+            })
+    }
+
     /// The declared container solved inside `rung`: same id, everything else unchanged.
     pub(crate) fn with_envelope(&self, rung: [i64; 3]) -> Container {
         let mut envelope = self.clone();

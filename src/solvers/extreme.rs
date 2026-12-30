@@ -8,7 +8,7 @@ use crate::contact_graph::{ContactEdge, ContactGraph};
 use crate::deadline::Deadline;
 use crate::geometry::{self, Aabb, Dimensions, Point, Rotation, ShapeType};
 use crate::hull::{self, HullShape};
-pub(crate) use crate::loads::{LoadSubject, calculate_top_loads, calculate_top_loads_with_graph};
+pub(crate) use crate::loads::{LoadSubject, calculate_top_loads_with_graph, settle_top_loads};
 use crate::made_to_measure::sides_of;
 use crate::model::*;
 use crate::pallet_overhang::{deck_alone, floor_support, moved};
@@ -301,6 +301,23 @@ impl ContainerState {
         for placement in preloaded {
             commit_placement(&mut state, placement);
         }
+        state
+    }
+
+    /// A container laid whole by formula: its load and top loads are settled once, not after
+    /// each placement. The initial origin is never updated or used for further search.
+    pub(super) fn laid(
+        container: Container,
+        sequence: usize,
+        mut placements: Vec<Placement>,
+    ) -> Self {
+        settle_top_loads(&mut placements);
+        let mut state = Self::new(container, sequence);
+        state.payload = placements.iter().fold(0, |payload: i64, placement| {
+            payload.saturating_add(placement.instance.item.weight.0)
+        });
+        state.packed.placements = placements;
+        state.used_volume = state.packed.used_volume();
         state
     }
 }
@@ -1799,10 +1816,8 @@ fn commit_placement(state: &mut ContainerState, placement: Placement) {
         .entry(envelope_box.origin.z)
         .or_default()
         .push(placement_index);
-    if !isolated_on_floor && let Some(loads) = calculate_top_loads(&state.packed.placements) {
-        for (placement, load) in state.packed.placements.iter_mut().zip(loads) {
-            placement.top_load = Weight(load.clamp(0, i64::MAX as i128) as i64);
-        }
+    if !isolated_on_floor {
+        settle_top_loads(&mut state.packed.placements);
     }
     if compression_sensitive {
         state.used_volume = state.packed.used_volume();
@@ -2946,11 +2961,7 @@ fn exceeds_void_fill_reserve(
 fn used_volume_with_current_loads(packed: &PackedContainer, placement: Placement) -> i128 {
     let mut projected = packed.clone();
     projected.placements.push(placement);
-    if let Some(loads) = calculate_top_loads(&projected.placements) {
-        for (placement, load) in projected.placements.iter_mut().zip(loads) {
-            placement.top_load = Weight(load.clamp(0, i64::MAX as i128) as i64);
-        }
-    }
+    settle_top_loads(&mut projected.placements);
     projected.used_volume()
 }
 
@@ -3080,7 +3091,7 @@ pub(super) fn eligible_containers(
 /// `_across_containers`/PHP's `acrossContainers`, which do the same per-template
 /// work and pay for it in `SolverMetrics` regardless of which template wins.
 #[allow(clippy::too_many_arguments)]
-fn try_pack_into(
+pub(super) fn try_pack_into(
     container: &Container,
     sequence: usize,
     remaining: &[ItemInstance],
@@ -4048,6 +4059,7 @@ pub(super) fn explain_unfit(request: &PackingRequest, item: &ItemInstance) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loads::calculate_top_loads;
 
     #[test]
     fn axle_points_already_offered_are_not_offered_again() {

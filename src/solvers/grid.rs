@@ -1,10 +1,11 @@
 use super::extreme::{
-    SCORE_SCALE, calculate_top_loads, container_order_key, dimensional_weight_ticks, score_solution,
+    ContainerState, SCORE_SCALE, container_order_key, dimensional_weight_ticks, score_solution,
+    settle_top_loads,
 };
 use crate::deadline::Deadline;
 use crate::geometry::{Dimensions, Point, Rotation};
 use crate::model::*;
-use crate::units::Weight;
+use crate::units::{Length, Weight};
 use std::cmp::Reverse;
 
 /// Ranking key for one candidate orientation: most *useful* units first --
@@ -93,6 +94,195 @@ fn grid_selection_key(
     key
 }
 
+/// Whether a regular lattice keeps every rule this item states.
+fn lattice_keeps_item_rules(item: &Item) -> bool {
+    item.group.is_none()
+        && item.tags.is_empty()
+        && item.eligible_container_tags.is_empty()
+        && item.max_stacked_items.is_none()
+        // The lattice is closed-form over boxes: it counts cells from envelope extents and
+        // caps a column from `max_top_load` arithmetic alone. Neither step can see a hull --
+        // it would tile bounding boxes and call the result exact -- and neither can see
+        // pressure, so a compressible column would be sized without ever asking whether its
+        // bottom item survives. The general solver checks both per candidate.
+        && item.shape_type == crate::geometry::ShapeType::RigidCuboid
+        && matches!(item.ground_contact_rule.as_deref(), None | Some("free"))
+}
+
+/// Whether a regular lattice keeps every rule this container states.
+fn lattice_keeps_container_rules(container: &Container) -> bool {
+    container.obstacles.is_empty()
+        && container.axles.is_none()
+        && container.void_fill_reserve_ppm == 0
+        && container.tag_limits.is_empty()
+        && container.max_stack_density.is_none()
+        // The lattice counts cells against the rigid frame alone; a bag's girth rule
+        // couples the axes, which the per-candidate check applies exactly.
+        && !container.is_flat_bag()
+        // The lattice rests every floor cell on the whole floor; a pallet's frame
+        // bears weight only on its deck, which the per-candidate check reads.
+        && container.deck.is_none()
+}
+
+/// The orientation whose lattice serves `count` units of `item` best, by `GridKey`. O(r).
+fn lattice_choice(
+    container: &Container,
+    item: &Item,
+    clearance: Length,
+    count: usize,
+) -> Option<GridChoice> {
+    let nesting = item.nesting_height.unwrap_or_default().0;
+    let mut best: Option<GridChoice> = None;
+    for (rotation, physical) in item.dimensions.unique_rotations(&item.allowed_rotations) {
+        let envelope = if clearance.0 > 0 {
+            physical.expand(clearance)
+        } else {
+            physical
+        };
+        let nx = container.inner_dimensions.length.0 / envelope.length.0;
+        let ny = container.inner_dimensions.width.0 / envelope.width.0;
+        // Turned on its side an item can be no taller than its nesting height, and then
+        // nothing can sink into it: that orientation stacks as a plain column.
+        let sink = if nesting < envelope.height.0 {
+            nesting
+        } else {
+            0
+        };
+        let mut nz = column_layers(container.inner_dimensions.height.0, envelope.height.0, sink);
+        // Every lattice edge joins two items of this one type, so the stacking-group
+        // rule holds for the whole lattice exactly when the type carries itself.
+        if item.must_be_on_floor || !item.carries_itself() {
+            nz = nz.min(1);
+        }
+        if let Some(maximum) = item.max_top_load
+            && item.weight.0 > 0
+        {
+            nz = nz.min((maximum.0 / item.weight.0).saturating_add(1));
+        }
+        let mut capacity = (nx as i128 * ny as i128 * nz as i128).min(usize::MAX as i128) as usize;
+        if let Some(maximum) = container.max_items {
+            capacity = capacity.min(maximum);
+        }
+        if let Some(maximum) = container.max_payload
+            && item.weight.0 > 0
+        {
+            capacity =
+                capacity.min(usize::try_from(maximum.0 / item.weight.0).unwrap_or(usize::MAX));
+        }
+        let useful = capacity.min(count);
+        let per_layer = items_per_layer(nx as i128, ny as i128);
+        let layers = useful.div_ceil(per_layer);
+        let top = if layers == 0 {
+            0
+        } else {
+            column_layer_z(layers as i64 - 1, envelope.height.0, sink) + envelope.height.0
+        };
+        let key = (Reverse(useful), top, envelope.volume(), rotation.as_str());
+        let replace = match &best {
+            Some((existing, ..)) => key < *existing,
+            None => true,
+        };
+        if replace {
+            best = Some((
+                key, rotation, physical, envelope, nx, ny, nz, capacity, sink,
+            ));
+        }
+    }
+    best
+}
+
+/// The unit in one cell of a lattice.
+fn lattice_placement(
+    instance: ItemInstance,
+    [x, y, z]: [i64; 3],
+    rotation: Rotation,
+    physical: Dimensions,
+    envelope: Dimensions,
+    sink: i64,
+    clearance: i64,
+) -> Placement {
+    let origin = Point {
+        x: x * envelope.length.0,
+        y: y * envelope.width.0,
+        z: column_layer_z(z, envelope.height.0, sink),
+    };
+    Placement {
+        instance,
+        position: Point {
+            x: origin.x + clearance,
+            y: origin.y + clearance,
+            z: origin.z + clearance,
+        },
+        rotation,
+        dimensions: physical,
+        envelope_origin: origin,
+        envelope_dimensions: envelope,
+        support_ratio: 1.0,
+        top_load: Weight(0),
+        fixed: false,
+    }
+}
+
+/// Whether [`lattice_filled`] stands in for [`try_grid`], which declines a box cut to measure:
+/// the lattice is a start this request runs, one box is cut, and nothing else stops it.
+pub(super) fn lattice_fills(request: &PackingRequest) -> bool {
+    let solvers = &request.config.solvers;
+    let grid_enabled = solvers.is_empty() || solvers.iter().any(|solver| solver == "grid");
+    let cuts_a_box = request
+        .containers
+        .iter()
+        .any(|container| container.made_to_measure.is_some());
+    grid_enabled
+        && cuts_a_box
+        && matches!(request.items.as_slice(), [item] if lattice_keeps_item_rules(item))
+        && request.containers.iter().all(lattice_keeps_container_rules)
+}
+
+/// One container filled with units of one item type as a regular lattice, each counted as one
+/// candidate; the budget stops it between two units. The container may be a rung of a box cut
+/// to measure: the lattice is sized against the one given. For u units, r rotations and
+/// p placements, copying the suffix brings time to O(r + p log(p+1) + (u-p)) and space to O(u).
+pub(super) fn lattice_filled(
+    container: Container,
+    sequence: usize,
+    units: &[ItemInstance],
+    request: &PackingRequest,
+    deadline: &Deadline,
+    metrics: &mut SolverMetrics,
+) -> (ContainerState, Vec<ItemInstance>) {
+    let clearance = request.config.clearance;
+    let choice = units
+        .first()
+        .and_then(|unit| lattice_choice(&container, &unit.item, clearance, units.len()));
+    let Some((_, rotation, physical, envelope, nx, ny, _, capacity, sink)) = choice else {
+        return (ContainerState::new(container, sequence), units.to_vec());
+    };
+    let cells = (0..)
+        .flat_map(|z| (0..ny).flat_map(move |y| (0..nx).map(move |x| [x, y, z])))
+        .take(capacity);
+    let mut placements = Vec::new();
+    for (unit, cell) in units.iter().zip(cells) {
+        if deadline.expired() || deadline.effort_stops(request, metrics) {
+            break;
+        }
+        metrics.search_nodes_expanded = metrics.search_nodes_expanded.saturating_add(1);
+        metrics.candidate_points_considered = metrics.candidate_points_considered.saturating_add(1);
+        metrics.orientations_considered = metrics.orientations_considered.saturating_add(1);
+        metrics.feasible_candidates = metrics.feasible_candidates.saturating_add(1);
+        placements.push(lattice_placement(
+            unit.clone(),
+            cell,
+            rotation,
+            physical,
+            envelope,
+            sink,
+            clearance.0,
+        ));
+    }
+    let left = units[placements.len()..].to_vec();
+    (ContainerState::laid(container, sequence, placements), left)
+}
+
 pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<PackingResult> {
     // A lattice is laid into empty containers; fixed items open containers of their own,
     // so the general search answers instead (docs/PLAN-REVISIONS.md).
@@ -114,35 +304,12 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                 .containers
                 .iter()
                 .any(|container| container.cost_minor != request.containers[0].cost_minor))
-        || request.items[0].group.is_some()
-        || !request.items[0].tags.is_empty()
-        || !request.items[0].eligible_container_tags.is_empty()
-        || request.items[0].max_stacked_items.is_some()
-        // The lattice is closed-form over boxes: it counts cells from envelope extents and
-        // caps a column from `max_top_load` arithmetic alone. Neither step can see a hull --
-        // it would tile bounding boxes and call the result exact -- and neither can see
-        // pressure, so a compressible column would be sized without ever asking whether its
-        // bottom item survives. The general solver checks both per candidate.
-        || request.items[0].shape_type != crate::geometry::ShapeType::RigidCuboid
-        || !matches!(
-            request.items[0].ground_contact_rule.as_deref(),
-            None | Some("free")
-        )
+        || !lattice_keeps_item_rules(&request.items[0])
         || request.containers.iter().any(|container| {
-            !container.obstacles.is_empty()
-                || container.axles.is_some()
-                || container.void_fill_reserve_ppm > 0
-                || !container.tag_limits.is_empty()
-                || container.max_stack_density.is_some()
-                // The lattice counts cells against the rigid frame alone; a bag's girth rule
-                // couples the axes, which the per-candidate check applies exactly.
-                || container.is_flat_bag()
+            !lattice_keeps_container_rules(container)
                 // A lattice sized against the machine maximum describes no box cut to
                 // measure; the general search runs the rung chain (D12).
                 || container.made_to_measure.is_some()
-                // The lattice rests every floor cell on the whole floor; a pallet's frame
-                // bears weight only on its deck, which the per-candidate check reads.
-                || container.deck.is_some()
         })
     {
         return None;
@@ -170,65 +337,7 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
     let mut capacities: Vec<(&Container, GridChoice, usize)> = container_order
         .into_iter()
         .filter_map(|container| {
-            let mut best: Option<GridChoice> = None;
-            for (rotation, physical) in item.dimensions.unique_rotations(&item.allowed_rotations) {
-                let envelope = if request.config.clearance.0 > 0 {
-                    physical.expand(request.config.clearance)
-                } else {
-                    physical
-                };
-                let nx = container.inner_dimensions.length.0 / envelope.length.0;
-                let ny = container.inner_dimensions.width.0 / envelope.width.0;
-                // Turned on its side an item can be no taller than its nesting height, and then
-                // nothing can sink into it: that orientation stacks as a plain column.
-                let sink = if nesting < envelope.height.0 {
-                    nesting
-                } else {
-                    0
-                };
-                let mut nz =
-                    column_layers(container.inner_dimensions.height.0, envelope.height.0, sink);
-                // Every lattice edge joins two items of this one type, so the stacking-group
-                // rule holds for the whole lattice exactly when the type carries itself.
-                if item.must_be_on_floor || !item.carries_itself() {
-                    nz = nz.min(1);
-                }
-                if let Some(maximum) = item.max_top_load
-                    && item.weight.0 > 0
-                {
-                    nz = nz.min((maximum.0 / item.weight.0).saturating_add(1));
-                }
-                let mut capacity =
-                    (nx as i128 * ny as i128 * nz as i128).min(usize::MAX as i128) as usize;
-                if let Some(maximum) = container.max_items {
-                    capacity = capacity.min(maximum);
-                }
-                if let Some(maximum) = container.max_payload
-                    && item.weight.0 > 0
-                {
-                    capacity = capacity
-                        .min(usize::try_from(maximum.0 / item.weight.0).unwrap_or(usize::MAX));
-                }
-                let useful = capacity.min(item.quantity);
-                let per_layer = items_per_layer(nx as i128, ny as i128);
-                let layers = useful.div_ceil(per_layer);
-                let top = if layers == 0 {
-                    0
-                } else {
-                    column_layer_z(layers as i64 - 1, envelope.height.0, sink) + envelope.height.0
-                };
-                let key = (Reverse(useful), top, envelope.volume(), rotation.as_str());
-                let replace = match &best {
-                    Some((existing, ..)) => key < *existing,
-                    None => true,
-                };
-                if replace {
-                    best = Some((
-                        key, rotation, physical, envelope, nx, ny, nz, capacity, sink,
-                    ));
-                }
-            }
-            let best = best?;
+            let best = lattice_choice(container, item, request.config.clearance, item.quantity)?;
             if best.7 == 0 {
                 // No rotation of the item fits this container at all; this holds
                 // for every unit of this container type, so it can never be
@@ -369,34 +478,19 @@ pub fn try_grid(request: &PackingRequest, deadline: &Deadline) -> Option<Packing
                             sequence: item.quantity - remaining + 1,
                         };
                         remaining -= 1;
-                        let origin = Point {
-                            x: x * envelope.length.0,
-                            y: y * envelope.width.0,
-                            z: column_layer_z(z, envelope.height.0, sink),
-                        };
-                        placements.push(Placement {
+                        placements.push(lattice_placement(
                             instance,
-                            position: Point {
-                                x: origin.x + clearance,
-                                y: origin.y + clearance,
-                                z: origin.z + clearance,
-                            },
+                            [x, y, z],
                             rotation,
-                            dimensions: physical,
-                            envelope_origin: origin,
-                            envelope_dimensions: envelope,
-                            support_ratio: 1.0,
-                            top_load: Weight(0),
-                            fixed: false,
-                        });
+                            physical,
+                            envelope,
+                            sink,
+                            clearance,
+                        ));
                     }
                 }
             }
-            if let Some(loads) = calculate_top_loads(&placements) {
-                for (placement, load) in placements.iter_mut().zip(loads) {
-                    placement.top_load = Weight(load.clamp(0, i64::MAX as i128) as i64);
-                }
-            }
+            settle_top_loads(&mut placements);
             containers.push(PackedContainer {
                 container: container.clone(),
                 sequence,

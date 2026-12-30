@@ -1986,6 +1986,14 @@ fn parse_rate_table(value: Option<&Value>) -> PackResult<Option<RateTable>> {
         fuel_surcharge_permille: optional("fuel_surcharge_permille")?,
         currency: optional_text(map.get("currency")),
     };
+    refuse_misshapen_rate_table(&table)?;
+    Ok(Some(table))
+}
+
+/// The brackets of a tariff, however it was built: at least one, one price for each, strictly
+/// ascending from above zero. `charge_minor` reads any other table as a wrong price rather than
+/// failing. `O(brackets)`.
+fn refuse_misshapen_rate_table(table: &RateTable) -> PackResult<()> {
     if table.weight_brackets_g.is_empty() {
         return Err(PackError::InvalidInput(
             "container.rate_table requires at least one weight bracket".into(),
@@ -2010,7 +2018,7 @@ fn parse_rate_table(value: Option<&Value>) -> PackResult<Option<RateTable>> {
             "container.rate_table weight brackets must be strictly ascending and positive".into(),
         ));
     }
-    Ok(Some(table))
+    Ok(())
 }
 
 fn parse_axles(value: Option<&Value>, unit: &str) -> PackResult<Option<[Axle; 2]>> {
@@ -2316,7 +2324,7 @@ fn with_solving_frames(request: &PackingRequest) -> PackingRequest {
 }
 
 fn validate_request(request: &PackingRequest) -> PackResult<()> {
-    refuse_foreign_currencies(request)?;
+    admit_currency_and_rate_tables(request)?;
     let refused = |detail: &str| Err(RequestError::new("invalid_value", "", detail).into());
     if request.containers.iter().any(|container| {
         container
@@ -2424,6 +2432,17 @@ fn validate_request(request: &PackingRequest) -> PackResult<()> {
                 container.id
             )));
         }
+        if container
+            .axles
+            .into_iter()
+            .flatten()
+            .any(|axle| axle.max_load.is_some_and(|load| load.0 < 0))
+        {
+            return Err(PackError::InvalidInput(format!(
+                "container {} axle max_load cannot be negative",
+                container.id
+            )));
+        }
         if let Some(boundary) = container.deformable_boundary {
             admit_gusset(container, boundary)?;
         }
@@ -2483,7 +2502,7 @@ fn refuse_excessive_billed_weight(request: &PackingRequest) -> PackResult<()> {
                 divisor,
                 &config.dimensional_weight_length_unit,
                 &config.dimensional_weight_weight_unit,
-            ) + i128::from(container.tare_weight.0);
+            ) + container.heaviest_tare();
             (container.quantity.map(|quantity| quantity as i128), billed)
         })
         .collect();
@@ -2536,10 +2555,11 @@ fn refuse_excessive_money(request: &PackingRequest) -> PackResult<()> {
     Ok(())
 }
 
-/// The JSON path's currency rules for a typed request, at the same pointers (F1): the
-/// request's code in ISO 4217 shape, then each rate table's in the same shape and equal to
-/// it, then its landed-cost ceiling (M1). `O(containers + brackets)`.
-fn refuse_foreign_currencies(request: &PackingRequest) -> PackResult<()> {
+/// The JSON path's money rules for a typed request, at the same pointers (F1): the request's
+/// currency code in ISO 4217 shape, then for each rate table its integers in range, its
+/// code in the same shape and equal to the request's, its landed-cost ceiling (M1) and its
+/// brackets. `O(containers + brackets)`.
+fn admit_currency_and_rate_tables(request: &PackingRequest) -> PackResult<()> {
     let currency = request.currency.as_deref();
     if let Some(code) = currency {
         request_errors::currency_shape(code, "/currency")?;
@@ -2549,6 +2569,7 @@ fn refuse_foreign_currencies(request: &PackingRequest) -> PackResult<()> {
             continue;
         };
         let at = format!("/containers/{index}/rate_table");
+        request_errors::rate_table_integers(table, &at)?;
         if let Some(code) = table.currency.as_deref() {
             request_errors::rate_table_currency(code, &format!("{at}/currency"), currency)?;
         }
@@ -2560,6 +2581,7 @@ fn refuse_foreign_currencies(request: &PackingRequest) -> PackResult<()> {
                 &at,
             )?;
         }
+        refuse_misshapen_rate_table(table)?;
     }
     Ok(())
 }
@@ -2782,8 +2804,7 @@ mod currency_tests {
     use super::{PackingRequest, pack_request, request_from_json};
     use serde_json::json;
 
-    /// A typed rate table is held to the request's currency as the JSON one is (F1); only
-    /// the crate can build one, so the typed branch is pinned here.
+    /// A typed rate table is held to the request's currency as the JSON one is (F1).
     #[test]
     fn a_typed_rate_table_in_another_currency_is_refused_at_its_pointer() {
         let mut request = request_from_json(&json!({
@@ -4174,7 +4195,8 @@ mod signed_rotation_tests {
     }
 }
 
-/// and on a typed request: the same two rules, reached without packing.
+/// and on a typed request: the same two rules, reached without packing. Three
+/// container refusals of the same path follow: two from 1.14.1 and the axle limit of.
 #[cfg(test)]
 mod typed_admission_ceiling_tests {
     use super::*;
@@ -4283,5 +4305,74 @@ mod typed_admission_ceiling_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn the_typed_billed_weight_counts_the_board_of_the_largest_box() {
+        let config = PackingConfig {
+            objective: "shipping_cost".into(),
+            dimensional_weight_divisor: Some(5000),
+            ..PackingConfig::default()
+        };
+        // Six square metres of board: 6 x 10^18 ticks a box, so one box fits the range.
+        let mut container = Container::new("machine", cube(1000));
+        let side = container.inner_dimensions.length.0;
+        container.made_to_measure = Some(MadeToMeasure {
+            minimum: [side; 3],
+            increment: [1; 3],
+            cost_per_square_metre_minor: 0,
+            tare_per_square_metre: 1_000_000_000_000_000_000,
+            outer_allowance: [0; 3],
+        });
+        assert_eq!(container.heaviest_tare(), 6_000_000_000_000_000_000);
+        assert_eq!(
+            refusal(&request(&[1], vec![container.clone()], config.clone())),
+            None
+        );
+        assert_eq!(
+            refusal(&request(&[2], vec![container], config)),
+            Some(("/containers".to_owned(), "above_maximum".to_owned()))
+        );
+    }
+
+    fn rejection(containers: Vec<Container>) -> String {
+        validate_request(&request(&[1], containers, PackingConfig::default()))
+            .expect_err("a request the typed path refuses")
+            .to_string()
+    }
+
+    #[test]
+    fn a_typed_container_smaller_outside_than_inside_is_refused() {
+        let mut inside_out = Container::new("box", cube(200));
+        inside_out.outer_dimensions = Some(cube(100));
+        let refused = rejection(vec![inside_out]);
+        assert!(
+            refused.contains("outer dimensions cannot be smaller than inner dimensions"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_typed_request_with_no_container_is_refused() {
+        let refused = rejection(Vec::new());
+        assert!(
+            refused.contains("at least one container is required"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_typed_axle_with_a_negative_limit_is_refused_by_the_container_it_is_on() {
+        let axle = |millimetres: i64, max_load: Option<Weight>| Axle {
+            position: Length(millimetres * Length::TICKS_PER_MM),
+            max_load,
+        };
+        let mut trailer = Container::new("trailer", cube(200));
+        trailer.axles = Some([axle(0, None), axle(200, Some(Weight(-1)))]);
+        let refused = rejection(vec![trailer]);
+        assert!(
+            refused.contains("container trailer axle max_load cannot be negative"),
+            "{refused}"
+        );
     }
 }

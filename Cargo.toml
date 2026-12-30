@@ -1,6 +1,6 @@
 [package]
 name = "packvium"
-version = "1.14.1"
+version = "1.15.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -30,3 +30,7 @@ web-time = "1.1.0"
 
 [dev-dependencies]
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+
+# The block beam's experiment switch (`src/solvers/portfolio.rs`), off in every release build.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(packvium_block_beam)"] }
